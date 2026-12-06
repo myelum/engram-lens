@@ -5,6 +5,7 @@ mod check;
 mod ci_slice;
 mod cli;
 mod doctor;
+mod egress;
 mod http;
 mod pdf;
 mod read;

@@ -298,3 +298,265 @@ fn http_probe_rejects_an_oversize_response_but_still_reports_status() {
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("http_status=200"));
 }
+
+#[test]
+fn http_probe_blocks_egress_when_decide_offline_env_is_set() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let marker = {
+        use std::os::unix::fs::PermissionsExt;
+        let curl = root.path().join("curl");
+        fs::write(&curl, "#!/bin/sh\nprintf 'called' > curl-marker\nexit 0\n").unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        root.path().join("curl-marker")
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let loopback_url = format!("http://{}/blocked", listener.local_addr().unwrap());
+
+    for (var, val) in [
+        ("DECIDE_OFFLINE", "1"),
+        ("DECIDE_OFFLINE", "true"),
+        ("DECIDE_OFFLINE", "YES"),
+        ("DECIDE_OFFLINE", " on "),
+        ("ENGRAM_RERANK_OFFLINE", "1"),
+    ] {
+        let mut loopback_cmd = engram_lens();
+        loopback_cmd
+            .current_dir(root.path())
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env(var, val)
+            .args(["http-probe", "--loopback", &loopback_url]);
+        #[cfg(unix)]
+        loopback_cmd.env("PATH", root.path());
+        let output = loopback_cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{var}={val}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.starts_with("engram-lens: ") && stderr.contains(var),
+            "{var}={val}: {stderr}"
+        );
+
+        let mut domain_cmd = engram_lens();
+        domain_cmd
+            .current_dir(root.path())
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .env(var, val)
+            .args(["http-probe", "https://example.invalid/"]);
+        #[cfg(unix)]
+        domain_cmd.env("PATH", root.path());
+        let domain_out = domain_cmd.output().unwrap();
+        assert_eq!(domain_out.status.code(), Some(2), "domain {var}={val}");
+        assert!(domain_out.stdout.is_empty());
+        let domain_err = String::from_utf8_lossy(&domain_out.stderr);
+        assert!(
+            domain_err.contains("offline mode") && domain_err.contains(var),
+            "domain {var}={val} must fail before DNS: {domain_err}"
+        );
+    }
+
+    assert!(matches!(
+        listener.accept(),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    #[cfg(unix)]
+    assert!(
+        !marker.exists(),
+        "curl must not be invoked when offline env is active"
+    );
+
+    // Falsy values must not trigger offline mode.
+    for falsy in ["0", "false", ""] {
+        let (ok_url, server) =
+            local_response("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+        let (body, _) = success(
+            engram_lens()
+                .current_dir(root.path())
+                .env_remove("ENGRAM_RERANK_OFFLINE")
+                .env("DECIDE_OFFLINE", falsy)
+                .args(["http-probe", "--loopback", &ok_url])
+                .output()
+                .unwrap(),
+        );
+        assert!(server.join().unwrap().starts_with("GET /fixture"));
+        assert_eq!(body, "ok");
+    }
+}
+
+#[test]
+fn http_probe_blocks_egress_on_no_egress_sentinel_in_cwd_and_ancestors() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("protected-repo");
+    let nested = repo.join("crates/sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join(".engram")).unwrap();
+    fs::write(repo.join(".engram/no-egress"), "").unwrap();
+    fs::create_dir_all(&nested).unwrap();
+
+    #[cfg(unix)]
+    let (fake_bin, marker) = {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = root.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let marker = root.path().join("curl-marker");
+        let curl = bin_dir.join("curl");
+        fs::write(
+            &curl,
+            format!(
+                "#!/bin/sh\nprintf 'called' > '{}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        (bin_dir, marker)
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let loopback_url = format!("http://{}/blocked", listener.local_addr().unwrap());
+
+    for dir in [&repo, &nested] {
+        for args in [
+            vec!["http-probe", "--loopback", loopback_url.as_str()],
+            vec!["http-probe", "https://example.invalid/"],
+        ] {
+            let mut cmd = engram_lens();
+            cmd.current_dir(dir)
+                .env_remove("DECIDE_OFFLINE")
+                .env_remove("ENGRAM_RERANK_OFFLINE")
+                .args(&args);
+            #[cfg(unix)]
+            cmd.env("PATH", &fake_bin);
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(2), "{dir:?} {args:?}");
+            assert!(output.stdout.is_empty());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.starts_with("engram-lens: ") && stderr.contains("no-egress"),
+                "{dir:?} {args:?}: {stderr}"
+            );
+        }
+    }
+
+    assert!(matches!(
+        listener.accept(),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    #[cfg(unix)]
+    assert!(
+        !marker.exists(),
+        "curl must not be invoked when .engram/no-egress is active"
+    );
+
+    // An independent nested git repo stops at its own .git root (parity with engram-reflex).
+    let child_repo = repo.join("independent-repo");
+    let child_sub = child_repo.join("src");
+    fs::create_dir_all(child_repo.join(".git")).unwrap();
+    fs::create_dir_all(&child_sub).unwrap();
+    let (ok_url, server) =
+        local_response("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+    let (body, _) = success(
+        engram_lens()
+            .current_dir(&child_sub)
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .args(["http-probe", "--loopback", &ok_url])
+            .output()
+            .unwrap(),
+    );
+    assert!(server.join().unwrap().starts_with("GET /fixture"));
+    assert_eq!(body, "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn http_probe_fails_closed_on_unreadable_engram_symlink_pwd_and_non_utf8_env() {
+    use std::ffi::OsString;
+    use std::os::unix::{
+        ffi::OsStringExt,
+        fs::{PermissionsExt, symlink},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let bin_dir = root.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let marker = root.path().join("curl-marker");
+    let curl = bin_dir.join("curl");
+    fs::write(
+        &curl,
+        format!(
+            "#!/bin/sh\nprintf 'called' > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. Unreadable `.engram` directory (mode 000) fails closed on non-root.
+    let locked_repo = root.path().join("locked");
+    let locked_engram = locked_repo.join(".engram");
+    fs::create_dir_all(&locked_engram).unwrap();
+    fs::set_permissions(&locked_engram, fs::Permissions::from_mode(0o000)).unwrap();
+    let locked_out = engram_lens()
+        .current_dir(&locked_repo)
+        .env("PATH", &bin_dir)
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .args(["http-probe", "https://example.invalid/"])
+        .output()
+        .unwrap();
+    fs::set_permissions(&locked_engram, fs::Permissions::from_mode(0o755)).unwrap();
+    if std::env::var("USER").as_deref() != Ok("root") {
+        assert_eq!(locked_out.status.code(), Some(2));
+        assert!(locked_out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&locked_out.stderr);
+        assert!(
+            stderr.contains("fail-closed") && stderr.contains("zero-egress boundary"),
+            "{stderr}"
+        );
+    }
+
+    // 2. Active PWD through a symlink inside a protected repo pointing outward blocks egress.
+    let protected = root.path().join("protected");
+    let open = root.path().join("open");
+    fs::create_dir_all(protected.join(".git")).unwrap();
+    fs::create_dir_all(protected.join(".engram")).unwrap();
+    fs::write(protected.join(".engram/no-egress"), "").unwrap();
+    fs::create_dir_all(open.join(".git")).unwrap();
+    let link_out = protected.join("link-open");
+    symlink(&open, &link_out).unwrap();
+    let pwd_out = engram_lens()
+        .current_dir(&open)
+        .env("PWD", &link_out)
+        .env("PATH", &bin_dir)
+        .env_remove("DECIDE_OFFLINE")
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .args(["http-probe", "https://example.invalid/"])
+        .output()
+        .unwrap();
+    assert_eq!(pwd_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&pwd_out.stderr).contains("no-egress"));
+
+    // 3. Non-UTF-8 DECIDE_OFFLINE env value fails closed.
+    let bad_env_out = engram_lens()
+        .current_dir(&open)
+        .env("PATH", &bin_dir)
+        .env_remove("ENGRAM_RERANK_OFFLINE")
+        .env("DECIDE_OFFLINE", OsString::from_vec(vec![0xff]))
+        .args(["http-probe", "https://example.invalid/"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_env_out.status.code(), Some(2));
+    let bad_err = String::from_utf8_lossy(&bad_env_out.stderr);
+    assert!(bad_err.contains("fail-closed") && bad_err.contains("DECIDE_OFFLINE"));
+
+    assert!(
+        !marker.exists(),
+        "curl must never be invoked on fail-closed cases"
+    );
+}

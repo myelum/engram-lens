@@ -1964,3 +1964,127 @@ fn ci_slice_r10_timestamp_calendar_duplicate_json_keys_and_two_part_order() {
     assert_eq!(jq_eval(&saf, ".outcome"), "failure", "{saf}");
     assert_eq!(jq_eval(&saf, ".anchors[0].kind"), "test_failure", "{saf}");
 }
+
+#[test]
+fn ci_slice_r11_two_part_ordering_and_drained_zero_count() {
+    // R11 P1-1: Reversed pytest `FAILED [` before `::` rejected in BOTH plain text & overflow.
+    for plain in [
+        b" FAILED [100%] tests/a.py::case\n".as_slice(),
+        b"xxxx FAILED [100%] tests/a.py::case\n",
+        b"test ... FAILED\n",
+        b"Summary [0 failed\n",
+        b"Summary [   failed\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], plain);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{plain:?} -> {s}");
+        assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{plain:?} -> {s}");
+    }
+
+    let mut rev_pytest = vec![b'x'; 16_384];
+    rev_pytest.extend_from_slice(b"\r");
+    rev_pytest.extend_from_slice(&vec![b'x'; 6_000]);
+    rev_pytest.extend_from_slice(b" FAILED [100%] tests/a.py::case\n");
+    let out_rp = run_stdin(&["ci-slice", "--format", "ir"], &rev_pytest);
+    let srp = String::from_utf8(out_rp.stdout).unwrap();
+    assert_eq!(jq_eval(&srp, ".outcome"), "unknown", "{srp}");
+    assert_eq!(jq_eval(&srp, ".anchors | length"), "0", "{srp}");
+
+    // R11 P1-2: Drained zero/non-integer/pre-prefix counts MUST NOT fabricate failure anchors.
+    let mut drained_zero = vec![b'x'; 16_384];
+    drained_zero.extend_from_slice(b"\rSummary [0");
+    drained_zero.extend_from_slice(&vec![b' '; 6_000]);
+    drained_zero.extend_from_slice(b"failed\n");
+
+    let mut drained_zero_summary = vec![b'x'; 16_384];
+    drained_zero_summary.extend_from_slice(b"\rSummary [1s] 0");
+    drained_zero_summary.extend_from_slice(&vec![b' '; 6_000]);
+    drained_zero_summary.extend_from_slice(b"failed\n");
+
+    let mut drained_zero_found = vec![b'x'; 16_384];
+    drained_zero_found.extend_from_slice(b"\rFound 0");
+    drained_zero_found.extend_from_slice(&vec![b' '; 6_000]);
+    drained_zero_found.extend_from_slice(b"errors\n");
+
+    let mut drained_zero_pytest = vec![b'x'; 16_384];
+    drained_zero_pytest.extend_from_slice(b"\r=== 0");
+    drained_zero_pytest.extend_from_slice(&vec![b' '; 6_000]);
+    drained_zero_pytest.extend_from_slice(b"failed\n");
+
+    let mut drained_zero_libtest = vec![b'x'; 16_384];
+    drained_zero_libtest.extend_from_slice(b"\rtest result: ok. 1 passed; 0");
+    drained_zero_libtest.extend_from_slice(&vec![b' '; 6_000]);
+    drained_zero_libtest.extend_from_slice(b"failed\n");
+
+    let mut drained_before_prefix = vec![b'x'; 16_384];
+    drained_before_prefix.extend_from_slice(b"\r1 ===");
+    drained_before_prefix.extend_from_slice(&vec![b' '; 6_000]);
+    drained_before_prefix.extend_from_slice(b"failed\n");
+
+    let mut drained_split_alnum = vec![b'x'; 16_384];
+    drained_split_alnum.extend_from_slice(b"\rSummary [1s] ");
+    drained_split_alnum.extend_from_slice(&vec![b'a'; 6_000]);
+    drained_split_alnum.extend_from_slice(b"1 failed\n");
+
+    let mut drained_cr_reset = vec![b'x'; 16_384];
+    drained_cr_reset.extend_from_slice(b"\rSummary [1s] 1\r");
+    drained_cr_reset.extend_from_slice(&vec![b' '; 6_000]);
+    drained_cr_reset.extend_from_slice(b"failed\n");
+
+    let mut straddle_16k_zero = b"Summary [0".to_vec();
+    straddle_16k_zero.extend_from_slice(&vec![b' '; 16_380]);
+    straddle_16k_zero.extend_from_slice(b"failed\n");
+
+    for (label, payload) in [
+        ("summary_0", drained_zero),
+        ("summary_1s_0", drained_zero_summary),
+        ("found_0", drained_zero_found),
+        ("pytest_0", drained_zero_pytest),
+        ("libtest_0", drained_zero_libtest),
+        ("before_prefix_1", drained_before_prefix),
+        ("split_alnum", drained_split_alnum),
+        ("cr_reset", drained_cr_reset),
+        ("straddle_16k_zero", straddle_16k_zero),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{label}: {s}");
+        assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{label}: {s}");
+    }
+
+    // R11 P1-2 positive: drained non-zero integer count STILL matches `test_failure` / `generic_error`.
+    let mut drained_one = vec![b'x'; 16_384];
+    drained_one.extend_from_slice(b"\rSummary [1s] 1");
+    drained_one.extend_from_slice(&vec![b' '; 6_000]);
+    drained_one.extend_from_slice(b"failed\n");
+
+    let mut drained_huge_pos = vec![b'x'; 16_384];
+    drained_huge_pos.extend_from_slice(b"\rSummary [1s] 1");
+    drained_huge_pos.extend_from_slice(&vec![b'0'; 6_000]);
+    drained_huge_pos.extend_from_slice(b" failed\n");
+
+    let mut straddle_16k_one = b"Summary [1s] 1".to_vec();
+    straddle_16k_one.extend_from_slice(&vec![b' '; 16_380]);
+    straddle_16k_one.extend_from_slice(b"failed\n");
+
+    let mut drained_found_two = vec![b'x'; 16_384];
+    drained_found_two.extend_from_slice(b"\rFound 2");
+    drained_found_two.extend_from_slice(&vec![b' '; 6_000]);
+    drained_found_two.extend_from_slice(b"errors\n");
+
+    for (label, payload, expected_kind) in [
+        ("summary_1", drained_one, "test_failure"),
+        ("summary_huge_pos", drained_huge_pos, "test_failure"),
+        ("straddle_16k_one", straddle_16k_one, "test_failure"),
+        ("found_2", drained_found_two, "generic_error"),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            expected_kind,
+            "{label}: {s}"
+        );
+    }
+}

@@ -1,6 +1,5 @@
 //! Warning-prefix checks and unified failure anchor classification.
 
-use super::green::parse_ascii_u64;
 use std::ops::Range;
 
 pub(crate) const EXCEPTIONS: &[&str] = &[
@@ -84,9 +83,10 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
     if let Some(m) = classify_test_failure(t) {
         return Some(m);
     }
-    if t.starts_with("thread '")
-        && let Some(pos) = t.find(" panicked at ")
+    if let Some(rest) = t.strip_prefix("thread '")
+        && let Some(rel) = rest.find(" panicked at ")
     {
+        let pos = "thread '".len() + rel;
         return Some(AnchorMatch::two_part(
             "rust_panic",
             0.."thread '".len(),
@@ -165,16 +165,21 @@ fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
         "LEAK [",
         "FAIL ",
         "(fail) ",
-        "FAILED ",
         "test result: FAILED",
     ];
     if let Some(m) = match_prefix_any(t, "test_failure", DIRECT) {
         return Some(m);
     }
-    if t.starts_with("test ")
-        && let Some(start) = t.len().checked_sub(" ... FAILED".len())
-        && t.ends_with(" ... FAILED")
+    if let Some(rest) = t.strip_prefix("FAILED ")
+        && !rest.trim_start().starts_with('[')
     {
+        return Some(AnchorMatch::single("test_failure", 0.."FAILED ".len()));
+    }
+    if let Some(rest) = t.strip_prefix("test ")
+        && let Some(rel) = rest.len().checked_sub(" ... FAILED".len())
+        && rest.ends_with(" ... FAILED")
+    {
+        let start = "test ".len() + rel;
         return Some(AnchorMatch::end_anchored(
             "test_failure",
             0.."test ".len(),
@@ -182,13 +187,20 @@ fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
         ));
     }
     for prefix in ["test result:", "Summary [", "==="] {
-        if t.starts_with(prefix)
-            && let Some(span) = find_positive_count_span(t, "failed")
+        if let Some(rest) = t.strip_prefix(prefix)
+            && let Some(span) = find_positive_count_span(rest, "failed")
         {
-            return Some(AnchorMatch::two_part("test_failure", 0..prefix.len(), span));
+            return Some(AnchorMatch::two_part(
+                "test_failure",
+                0..prefix.len(),
+                prefix.len() + span.start..prefix.len() + span.end,
+            ));
         }
     }
-    if let (Some(cc), Some(fl)) = (t.find("::"), t.find(" FAILED [")) {
+    if let Some(cc) = t.find("::")
+        && let Some(rel) = t[cc + 2..].find(" FAILED [")
+    {
+        let fl = cc + 2 + rel;
         return Some(AnchorMatch::two_part(
             "test_failure",
             cc..cc + 2,
@@ -259,13 +271,13 @@ fn classify_generic_failure(t: &str) -> Option<AnchorMatch> {
     if let Some(span) = find_nonzero_exit_status_span(t) {
         return Some(AnchorMatch::single("generic_error", span));
     }
-    if t.starts_with("Found ")
-        && let Some(span) = find_positive_count_span(t, "error")
+    if let Some(rest) = t.strip_prefix("Found ")
+        && let Some(span) = find_positive_count_span(rest, "error")
     {
         return Some(AnchorMatch::two_part(
             "generic_error",
             0.."Found ".len(),
-            span,
+            "Found ".len() + span.start.."Found ".len() + span.end,
         ));
     }
     None
@@ -343,13 +355,19 @@ pub(crate) fn find_positive_count_span(line: &str, keyword: &str) -> Option<Rang
     for (start, end, tok) in ascii_alnum_spans(line) {
         let matches_kw = tok.eq_ignore_ascii_case(keyword)
             || (keyword == "error" && tok.eq_ignore_ascii_case("errors"));
-        if matches_kw && prev.map(|(_, _, p)| p).and_then(parse_ascii_u64) != Some(0) {
-            let span_start = prev.map_or(start, |(s, _, _)| s);
-            return Some(span_start..end);
+        if matches_kw
+            && let Some((prev_start, _, prev_tok)) = prev
+            && is_nonzero_ascii_digits(prev_tok)
+        {
+            return Some(prev_start..end);
         }
         prev = Some((start, end, tok));
     }
     None
+}
+
+fn is_nonzero_ascii_digits(tok: &str) -> bool {
+    !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) && tok.bytes().any(|b| b != b'0')
 }
 
 fn ascii_alnum_spans(line: &str) -> impl Iterator<Item = (usize, usize, &str)> {
@@ -383,5 +401,59 @@ mod tests {
             classify_anchor("error[E0308]: mismatched"),
             Some("cargo_error")
         );
+    }
+
+    #[test]
+    fn two_part_rules_enforce_strict_ordering_and_positive_integer_counts() {
+        for rejected in [
+            " FAILED [100%] tests/a.py::case",
+            "xxxx FAILED [100%] tests/a.py::case",
+            "FAILED [100%]",
+            "test ... FAILED",
+            " panicked at src/lib.rs:1:1 thread 'worker'",
+            "Summary [0 failed",
+            "Summary [   failed",
+            "Summary [1s] failed",
+            "Summary [1s] 0 failed",
+            "=== failed ===",
+            "=== 0 failed ===",
+            "test result: ok. 1 passed; 0 failed",
+            "Found error in src/a.ts",
+            "Found 0 errors in src/a.ts",
+            " 1 failed Summary [",
+        ] {
+            assert_eq!(classify_anchor(rejected), None, "must reject {rejected:?}");
+        }
+        for (accepted, expected) in [
+            ("tests/a.py::case FAILED [100%]", "test_failure"),
+            (
+                "FAILED [100%] tests/a.py::case FAILED [100%]",
+                "test_failure",
+            ),
+            ("FAILED tests/a.py::case - AssertionError", "test_failure"),
+            ("test foo ... FAILED", "test_failure"),
+            ("thread 'worker' panicked at src/lib.rs:1:1", "rust_panic"),
+            ("Summary [1s] 1 failed", "test_failure"),
+            ("Summary [1s] 0 failed, 2 failed", "test_failure"),
+            ("=== 1 failed in 0.1s ===", "test_failure"),
+            (
+                "test result: ok. 1 passed; 999999999999999999999999999 failed",
+                "test_failure",
+            ),
+            ("Found 1 error in src/a.ts", "generic_error"),
+            ("Found 2 errors in src/a.ts", "generic_error"),
+        ] {
+            let m = classify_anchor_match(accepted)
+                .unwrap_or_else(|| panic!("must accept {accepted:?}"));
+            assert_eq!(m.kind, expected, "{accepted:?}");
+            if let Some(req) = m.required_prefix {
+                assert!(
+                    req.end <= m.span.start,
+                    "prefix_end {} > suffix_start {} for {accepted:?}",
+                    req.end,
+                    m.span.start
+                );
+            }
+        }
     }
 }

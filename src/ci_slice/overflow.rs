@@ -149,7 +149,7 @@ impl OverflowTracker {
                     seg_prefix.push(ch);
                 }
                 seg_clean_tail.push(ch);
-                two_part.feed_char(ch);
+                two_part.feed_char(ch, emit);
                 if let Some(text) = gha.feed_char(ch)
                     && emit
                     && !seg_prefix_is_warning(seg_prefix)
@@ -202,7 +202,7 @@ impl OverflowTracker {
             let anchors = &mut self.anchors;
             self.esc.finish_segment(|ch| {
                 seg_clean_tail.push(ch);
-                two_part.feed_char(ch);
+                two_part.feed_char(ch, true);
                 if let Some(text) = gha.feed_char(ch)
                     && !seg_prefix_is_warning(seg_prefix)
                 {
@@ -253,9 +253,14 @@ impl OverflowTracker {
             }
         }
 
-        for anchor in
-            harvest_overflow_segment(&tail_clean.text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES)
-        {
+        let harvested =
+            harvest_overflow_segment(&tail_clean.text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES);
+        if !self.seg_truncated {
+            for anchor in &harvested {
+                self.two_part.clear_count_matches_for_kind(anchor.kind);
+            }
+        }
+        for anchor in harvested {
             record_overflow_anchor(&mut self.anchors, anchor);
         }
     }

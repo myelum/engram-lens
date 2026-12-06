@@ -1,14 +1,12 @@
 //! O(1)-memory streaming matcher for embedded non-GHA two-part anchors with strict byte ordering.
 
 use super::{
-    ansi::strip_gha_timestamp,
-    detect::{find_positive_count_span, is_warning_start},
-    envelope::truncate_utf8,
-    overflow::HarvestedAnchor,
-    overflow_stream::advance_match,
+    ansi::strip_gha_timestamp, detect::is_warning_start, envelope::truncate_utf8,
+    overflow::HarvestedAnchor, overflow_stream::advance_match,
 };
 
 const MAX_TWO_PART_CAPTURE: usize = 48;
+const MAX_COUNT_SIG_DIGITS: usize = 16;
 
 const TWO_PART_PATTERNS: [&[u8]; 7] = [
     b"test ",
@@ -26,14 +24,126 @@ struct CapturedPrefix {
     end_pos: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct TokenRecord {
+    start_pos: u64,
+    is_positive_int: bool,
+    sig: [u8; MAX_COUNT_SIG_DIGITS],
+    sig_len: u8,
+}
+
+impl TokenRecord {
+    fn sig_str(&self) -> &str {
+        std::str::from_utf8(&self.sig[..self.sig_len as usize]).unwrap_or("1")
+    }
+}
+
+#[derive(Clone)]
+struct CountMatch {
+    count_text: String,
+    keyword: &'static str,
+}
+
+#[derive(Default)]
+struct StreamTokenState {
+    in_token: bool,
+    curr_start: u64,
+    curr_all_digits: bool,
+    curr_has_nonzero: bool,
+    curr_word: [u8; 8],
+    curr_word_len: u8,
+    curr_total_len: u8,
+    curr_sig: [u8; MAX_COUNT_SIG_DIGITS],
+    curr_sig_len: u8,
+    prev: Option<TokenRecord>,
+}
+
+impl StreamTokenState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push_alnum(&mut self, byte: u8, start_pos: u64) {
+        let is_digit = byte.is_ascii_digit();
+        if !self.in_token {
+            self.in_token = true;
+            self.curr_start = start_pos;
+            self.curr_all_digits = is_digit;
+            self.curr_has_nonzero = is_digit && byte != b'0';
+            self.curr_word[0] = byte;
+            self.curr_word_len = 1;
+            self.curr_total_len = 1;
+            self.curr_sig_len = 0;
+            if self.curr_has_nonzero {
+                self.curr_sig[0] = byte;
+                self.curr_sig_len = 1;
+            }
+            return;
+        }
+        self.curr_all_digits &= is_digit;
+        if is_digit && byte != b'0' {
+            self.curr_has_nonzero = true;
+        }
+        if (self.curr_word_len as usize) < self.curr_word.len() {
+            self.curr_word[self.curr_word_len as usize] = byte;
+            self.curr_word_len += 1;
+        }
+        self.curr_total_len = self.curr_total_len.saturating_add(1);
+        if self.curr_all_digits
+            && self.curr_has_nonzero
+            && (self.curr_sig_len as usize) < self.curr_sig.len()
+        {
+            self.curr_sig[self.curr_sig_len as usize] = byte;
+            self.curr_sig_len += 1;
+        }
+    }
+
+    fn current_keyword(&self) -> Option<&'static str> {
+        if !self.in_token {
+            return None;
+        }
+        let len = self.curr_total_len as usize;
+        if len == 6 && self.curr_word[..6].eq_ignore_ascii_case(b"failed") {
+            return Some("failed");
+        }
+        if len == 5 && self.curr_word[..5].eq_ignore_ascii_case(b"error") {
+            return Some("error");
+        }
+        if len == 6 && self.curr_word[..6].eq_ignore_ascii_case(b"errors") {
+            return Some("errors");
+        }
+        None
+    }
+
+    fn finish_token(&mut self) -> Option<(TokenRecord, &'static str)> {
+        if !self.in_token {
+            return None;
+        }
+        let matched = self
+            .current_keyword()
+            .and_then(|kw| self.prev.filter(|p| p.is_positive_int).map(|p| (p, kw)));
+        self.prev = Some(TokenRecord {
+            start_pos: self.curr_start,
+            is_positive_int: self.curr_all_digits && self.curr_has_nonzero,
+            sig: self.curr_sig,
+            sig_len: self.curr_sig_len,
+        });
+        self.in_token = false;
+        matched
+    }
+}
+
 /// O(1)-memory streaming matcher for embedded non-GHA two-part anchor starts.
 /// Tracks the exact cleaned-stream UTF-8 byte offset (`stream_pos`) so every captured
-/// prefix records the byte offset immediately after its match (`end_pos`).
+/// prefix records the byte offset immediately after its match (`end_pos`), and tracks
+/// preceding ASCII-alnum token integer status across rolling tail drains.
 #[derive(Default)]
 pub(crate) struct TwoPartTracker {
     stream_pos: u64,
     matched: [u8; 7],
     captured: [Option<CapturedPrefix>; 7],
+    tokens: StreamTokenState,
+    count_matches: [Option<CountMatch>; 4],
 }
 
 impl TwoPartTracker {
@@ -41,10 +151,34 @@ impl TwoPartTracker {
         self.stream_pos = 0;
         self.matched = [0; 7];
         self.captured = Default::default();
+        self.tokens.reset();
+        self.count_matches = Default::default();
     }
 
-    pub(crate) fn feed_char(&mut self, ch: char) {
+    pub(crate) fn clear_count_matches_for_kind(&mut self, kind: &str) {
+        match kind {
+            "test_failure" => {
+                self.count_matches[0] = None;
+                self.count_matches[1] = None;
+                self.count_matches[2] = None;
+            }
+            "generic_error" => {
+                self.count_matches[3] = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn feed_char(&mut self, ch: char, record_count_matches: bool) {
+        let ch_start = self.stream_pos;
         self.stream_pos = self.stream_pos.saturating_add(ch.len_utf8() as u64);
+        if ch.is_ascii_alphanumeric() {
+            self.tokens.push_alnum(ch as u8, ch_start);
+        } else if let Some((prev, kw)) = self.tokens.finish_token()
+            && record_count_matches
+        {
+            self.record_count_match(prev, kw);
+        }
         for (i, pat) in TWO_PART_PATTERNS.iter().enumerate() {
             if let Some(cap) = &mut self.captured[i] {
                 if cap.text.len() + ch.len_utf8() <= MAX_TWO_PART_CAPTURE {
@@ -64,6 +198,41 @@ impl TwoPartTracker {
                 self.matched[i] = 0;
             }
         }
+    }
+
+    fn record_count_match(&mut self, prev: TokenRecord, kw: &'static str) {
+        let indices: &[usize] = if kw == "failed" { &[2, 3, 4] } else { &[5] };
+        for &idx in indices {
+            if let Some(cap) = &self.captured[idx]
+                && prev.start_pos >= cap.end_pos
+                && self.count_matches[idx - 2].is_none()
+            {
+                self.count_matches[idx - 2] = Some(CountMatch {
+                    count_text: prev.sig_str().to_owned(),
+                    keyword: kw,
+                });
+            }
+        }
+    }
+
+    fn count_match_for(&self, idx: usize, is_segment_end: bool) -> Option<(&str, String)> {
+        let cap = self.captured[idx].as_ref()?;
+        if let Some(m) = &self.count_matches[idx - 2] {
+            return Some((
+                cap.text.trim_end(),
+                format!("{} {}", m.count_text, m.keyword),
+            ));
+        }
+        if is_segment_end
+            && let Some(kw) = self.tokens.current_keyword()
+            && ((idx <= 4 && kw == "failed") || (idx == 5 && kw != "failed"))
+            && let Some(prev) = self.tokens.prev
+            && prev.is_positive_int
+            && prev.start_pos >= cap.end_pos
+        {
+            return Some((cap.text.trim_end(), format!("{} {kw}", prev.sig_str())));
+        }
+        None
     }
 
     fn captured(&self, idx: usize) -> Option<(&str, u64)> {
@@ -91,6 +260,21 @@ pub(crate) fn harvest_two_part_truncated(
     if is_warning_start(normalize_prefix(seg_prefix)) {
         return out;
     }
+    let mut push = |kind, text| out.push(HarvestedAnchor { kind, text });
+    for idx in [2, 3, 4] {
+        if let Some((head, tail)) = two_part.count_match_for(idx, is_segment_end) {
+            push(
+                "test_failure",
+                join_bounded_parts(head, " ... ", &tail, max_len),
+            );
+        }
+    }
+    if let Some((head, tail)) = two_part.count_match_for(5, is_segment_end) {
+        push(
+            "generic_error",
+            join_bounded_parts(head, " ... ", &tail, max_len),
+        );
+    }
     let trimmed_start = tail_text.trim_start();
     let lead_ws = tail_text.len() - trimmed_start.len();
     let tail_t = trimmed_start.trim_end();
@@ -98,7 +282,6 @@ pub(crate) fn harvest_two_part_truncated(
         return out;
     }
     let tail_t_start = tail_start_pos.saturating_add(lead_ws as u64);
-    let mut push = |kind, text| out.push(HarvestedAnchor { kind, text });
     if is_segment_end
         && let Some((head, end_pos)) = two_part.captured(0)
         && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
@@ -116,28 +299,6 @@ pub(crate) fn harvest_two_part_truncated(
         push(
             "rust_panic",
             join_bounded_parts(head, "...'", &after[pos..], max_len),
-        );
-    }
-    for idx in [2, 3, 4] {
-        if let Some((head, end_pos)) = two_part.captured(idx)
-            && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
-            && let Some(span) = find_positive_count_span(after, "failed")
-            && (is_segment_end || span.end < after.len())
-        {
-            push(
-                "test_failure",
-                join_bounded_parts(head, " ... ", &after[span.start..], max_len),
-            );
-        }
-    }
-    if let Some((head, end_pos)) = two_part.captured(5)
-        && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
-        && let Some(span) = find_positive_count_span(after, "error")
-        && (is_segment_end || span.end < after.len())
-    {
-        push(
-            "generic_error",
-            join_bounded_parts(head, " ... ", &after[span.start..], max_len),
         );
     }
     if let Some((_, end_pos)) = two_part.captured(6)
@@ -190,13 +351,57 @@ mod tests {
         ] {
             let mut tracker = TwoPartTracker::default();
             for ch in sample.chars() {
-                tracker.feed_char(ch);
+                tracker.feed_char(ch, true);
             }
             let anchors = harvest_two_part_truncated("", &tracker, sample, 0, true, 512);
             assert!(
                 anchors.is_empty(),
                 "must not fabricate reversed anchor for {sample:?}: {anchors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn two_part_tracker_preserves_preceding_token_status_across_drained_tails() {
+        let pad_spaces = " ".repeat(6_000);
+        for zero_or_non_int in [
+            format!("Summary [0{pad_spaces}failed"),
+            format!("Summary [1s] 0{pad_spaces}failed"),
+            format!("Summary [1s] foo{pad_spaces}failed"),
+            format!("1 ==={pad_spaces}failed"),
+            format!("Summary [1s] {}1 failed", "a".repeat(6_000)),
+            format!("Found 0{pad_spaces}errors"),
+        ] {
+            let mut tracker = TwoPartTracker::default();
+            for ch in zero_or_non_int.chars() {
+                tracker.feed_char(ch, true);
+            }
+            let tail = &zero_or_non_int[zero_or_non_int.len() - 2048..];
+            let tail_start = (zero_or_non_int.len() - 2048) as u64;
+            let anchors = harvest_two_part_truncated("", &tracker, tail, tail_start, true, 512);
+            assert!(
+                anchors.is_empty(),
+                "must not match non-positive drained count: {anchors:?}"
+            );
+        }
+
+        for (positive, expected_kind) in [
+            (format!("Summary [1s] 1{pad_spaces}failed"), "test_failure"),
+            (
+                format!("Summary [1s] 1{} failed", "0".repeat(6_000)),
+                "test_failure",
+            ),
+            (format!("Found 2{pad_spaces}errors"), "generic_error"),
+        ] {
+            let mut tracker = TwoPartTracker::default();
+            for ch in positive.chars() {
+                tracker.feed_char(ch, true);
+            }
+            let tail = &positive[positive.len() - 2048..];
+            let tail_start = (positive.len() - 2048) as u64;
+            let anchors = harvest_two_part_truncated("", &tracker, tail, tail_start, true, 512);
+            assert_eq!(anchors.len(), 1, "anchors={anchors:?}");
+            assert_eq!(anchors[0].kind, expected_kind);
         }
     }
 }

@@ -206,11 +206,15 @@ fn stub_backends(dns: &str) -> (tempfile::TempDir, Command) {
     fs::write(
         &curl,
         r#"#!/bin/sh
+if [ "$1" = '--version' ]; then
+    printf 'curl 8.4.0 (fixture)\n'
+    exit 0
+fi
 printf '%s\n' "$@"
 while [ "$#" -gt 0 ]; do
     if [ "$1" = '--write-out' ]; then
         shift
-        path=${1#'%output{'}
+        path=${1##*'%output{'}
         path=${path%%'}'*}
         printf '200' > "$path"
         exit 0

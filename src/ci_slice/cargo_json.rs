@@ -2,7 +2,7 @@
 
 use super::{
     FailureHints,
-    ansi::clean_line,
+    ansi::clean_single_segment,
     envelope::truncate_utf8,
     hints::cap_field,
     json_parse::{JsonValue, parse_json},
@@ -72,9 +72,16 @@ pub(crate) struct CargoJsonTracker {
     rendered_lines: Vec<String>,
     rendered_truncated: bool,
     field_clipped: bool,
+    saw_control_or_bad_escape: bool,
 }
 
 impl CargoJsonTracker {
+    fn mark_malformed(&mut self) -> CargoLineResult {
+        self.saw_unknown_or_malformed = true;
+        self.terminal_build = TerminalBuild::None;
+        CargoLineResult::UnknownOrMalformedJson
+    }
+
     /// Validate RAW line bytes (strict UTF-8 + RFC-8259 control-byte rejection) BEFORE
     /// any display normalization so malformed raw JSON can never normalize into valid JSON.
     pub(crate) fn feed_raw_line(&mut self, line_no: usize, raw: &[u8]) -> CargoLineResult {
@@ -88,19 +95,13 @@ impl CargoJsonTracker {
             return CargoLineResult::PlainText;
         }
         let Ok(strict_str) = std::str::from_utf8(trimmed) else {
-            self.saw_unknown_or_malformed = true;
-            self.terminal_build = TerminalBuild::None;
-            return CargoLineResult::UnknownOrMalformedJson;
+            return self.mark_malformed();
         };
         let Some(JsonValue::Object(obj)) = parse_json(strict_str) else {
-            self.saw_unknown_or_malformed = true;
-            self.terminal_build = TerminalBuild::None;
-            return CargoLineResult::UnknownOrMalformedJson;
+            return self.mark_malformed();
         };
         let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
-            self.saw_unknown_or_malformed = true;
-            self.terminal_build = TerminalBuild::None;
-            return CargoLineResult::UnknownOrMalformedJson;
+            return self.mark_malformed();
         };
         match reason {
             "compiler-artifact" | "build-script-executed" => {
@@ -110,11 +111,7 @@ impl CargoJsonTracker {
             }
             "build-finished" => self.handle_build_finished(&obj),
             "compiler-message" => self.handle_compiler_message(line_no, &obj),
-            _ => {
-                self.saw_unknown_or_malformed = true;
-                self.terminal_build = TerminalBuild::None;
-                CargoLineResult::UnknownOrMalformedJson
-            }
+            _ => self.mark_malformed(),
         }
     }
 
@@ -139,11 +136,7 @@ impl CargoJsonTracker {
                     priority: 2,
                 }
             }
-            None => {
-                self.saw_unknown_or_malformed = true;
-                self.terminal_build = TerminalBuild::None;
-                CargoLineResult::UnknownOrMalformedJson
-            }
+            None => self.mark_malformed(),
         }
     }
 
@@ -163,16 +156,19 @@ impl CargoJsonTracker {
             "warning" | "note" | "help" => CargoLineResult::BenignJson,
             "failure-note" => {
                 self.saw_failure_note = true;
-                let (lines, truncated) = collect_rendered(msg);
+                let (lines, truncated, bad_input) = collect_rendered(msg);
                 self.rendered_truncated |= truncated;
+                self.saw_control_or_bad_escape |= bad_input;
                 self.push_rendered(&lines);
                 let raw = msg
                     .get("message")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("failure-note");
+                let (anchor_text, anchor_clipped) = cap_anchor(format!("failure-note: {raw}"));
+                self.field_clipped |= anchor_clipped;
                 CargoLineResult::FailureJson {
                     rendered_lines: lines,
-                    anchor_text: cap_anchor(format!("failure-note: {raw}")),
+                    anchor_text,
                     priority: 2,
                 }
             }
@@ -181,10 +177,16 @@ impl CargoJsonTracker {
                 if l == "ice" {
                     self.saw_ice = true;
                 }
-                let (hints, lines, raw_msg, summary_text, truncated, field_clipped) =
-                    extract_compiler_message(msg, l);
-                self.rendered_truncated |= truncated;
-                self.field_clipped |= field_clipped;
+                let extracted = extract_compiler_message(msg, l);
+                self.rendered_truncated |= extracted.rendered_truncated;
+                self.field_clipped |= extracted.field_clipped;
+                self.saw_control_or_bad_escape |= extracted.bad_input;
+                let (hints, lines, raw_msg, summary_text) = (
+                    extracted.hints,
+                    extracted.lines,
+                    extracted.raw_msg,
+                    extracted.summary_text,
+                );
                 let is_summary_only = hints.primary_file.is_none()
                     && hints.error_code.is_none()
                     && (raw_msg.starts_with("aborting due to")
@@ -234,11 +236,13 @@ impl CargoJsonTracker {
         self,
         input_truncated: bool,
         malformed_escape: bool,
+        stripped_control: bool,
         cr_segments_clipped: bool,
     ) -> CargoFinal {
         if !self.saw_cargo_json {
             return CargoFinal::NotCargo;
         }
+        let bad_bytes = malformed_escape || stripped_control || self.saw_control_or_bad_escape;
         let clean_eligible = self.terminal_build == TerminalBuild::Succeeded
             && self.build_finished_count == 1
             && !self.ever_failed_build
@@ -250,7 +254,7 @@ impl CargoJsonTracker {
             && !self.field_clipped
             && !cr_segments_clipped
             && !input_truncated
-            && !malformed_escape;
+            && !bad_bytes;
         if clean_eligible {
             return CargoFinal::ResolvedClean;
         }
@@ -267,12 +271,12 @@ impl CargoJsonTracker {
                 && !self.field_clipped
                 && !cr_segments_clipped
                 && !input_truncated
-                && !malformed_escape;
+                && !bad_bytes;
+            let mut merge_truncated = false;
             if short_circuit {
-                // P1-5: place the selected specific error's rendered lines FIRST so primary
+                // Place the selected specific error's rendered lines FIRST so primary
                 // priority always goes to the specific diagnostic rather than summary-only lines.
                 let mut ordered = primary.rendered_lines;
-                let mut merge_truncated = false;
                 for line in self.rendered_lines {
                     if ordered.contains(&line) {
                         continue;
@@ -291,17 +295,11 @@ impl CargoJsonTracker {
                         anchor_text: primary.anchor_text,
                     };
                 }
-                return CargoFinal::Unresolved {
-                    has_failure: true,
-                    fallback_failure: primary.failure,
-                    rendered_truncated: true,
-                    field_clipped: self.field_clipped,
-                };
             }
             return CargoFinal::Unresolved {
                 has_failure: true,
                 fallback_failure: primary.failure,
-                rendered_truncated: self.rendered_truncated,
+                rendered_truncated: self.rendered_truncated || merge_truncated,
                 field_clipped: self.field_clipped,
             };
         }
@@ -316,64 +314,80 @@ impl CargoJsonTracker {
 }
 
 fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
-    if let Some(stripped) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        raw = stripped;
+    raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    while raw
+        .first()
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r'))
+    {
+        raw = &raw[1..];
     }
-    while let Some(&b) = raw.first() {
-        if matches!(b, b' ' | b'\t' | b'\r') {
-            raw = &raw[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = raw.last() {
-        if matches!(b, b' ' | b'\t' | b'\r') {
-            raw = &raw[..raw.len() - 1];
-        } else {
-            break;
-        }
+    while raw
+        .last()
+        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r'))
+    {
+        raw = &raw[..raw.len() - 1];
     }
     raw
 }
 
-fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool) {
+fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
+    let mut bad_input = false;
     if let Some(rendered) = msg.get("rendered").and_then(JsonValue::as_str) {
-        let mut lines = rendered.lines();
-        for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
-            let cleaned = clean_line(rline);
-            truncated |= cleaned.cr_segments_clipped;
-            if !cleaned.text.trim().is_empty() {
-                out.push(cleaned.text);
-            }
-        }
-        if lines.next().is_some() {
-            truncated = true;
-        }
+        push_cleaned_rendered(rendered, &mut out, &mut truncated, &mut bad_input);
     }
     if out.is_empty()
         && let Some(raw) = msg.get("message").and_then(JsonValue::as_str)
     {
-        let mut lines = raw.lines();
-        for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
-            let cleaned = clean_line(rline);
-            truncated |= cleaned.cr_segments_clipped;
-            if !cleaned.text.trim().is_empty() {
-                out.push(cleaned.text);
+        push_cleaned_rendered(raw, &mut out, &mut truncated, &mut bad_input);
+    }
+    (out, truncated, bad_input)
+}
+
+fn push_cleaned_rendered(
+    text: &str,
+    out: &mut Vec<String>,
+    truncated: &mut bool,
+    bad_input: &mut bool,
+) {
+    let mut lines = text.lines();
+    for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
+        for part in rline.split('\r') {
+            if part.is_empty() {
+                continue;
             }
-        }
-        if lines.next().is_some() {
-            truncated = true;
+            let cleaned = clean_single_segment(part);
+            *bad_input |= cleaned.malformed_escape || cleaned.stripped_control;
+            if cleaned.text.trim().is_empty() {
+                continue;
+            }
+            if out.len() >= MAX_RENDERED_LINES {
+                *truncated = true;
+                return;
+            }
+            out.push(cleaned.text);
         }
     }
-    (out, truncated)
+    if lines.next().is_some() {
+        *truncated = true;
+    }
+}
+
+struct ExtractedCompilerMessage {
+    hints: FailureHints,
+    lines: Vec<String>,
+    raw_msg: String,
+    summary_text: String,
+    rendered_truncated: bool,
+    field_clipped: bool,
+    bad_input: bool,
 }
 
 fn extract_compiler_message(
     msg: &HashMap<String, JsonValue>,
     level: &str,
-) -> (FailureHints, Vec<String>, String, String, bool, bool) {
+) -> ExtractedCompilerMessage {
     let mut field_clipped = false;
     let mut error_code = msg
         .get("code")
@@ -414,18 +428,22 @@ fn extract_compiler_message(
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_owned();
+    let msg_has_ctrl = raw_msg
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f);
     let display_msg = if raw_msg.is_empty() {
         "compiler error"
     } else {
         raw_msg.as_str()
     };
-    let summary_text = cap_anchor(match &error_code {
+    let (summary_text, anchor_clipped) = cap_anchor(match &error_code {
         Some(code) => format!("error[{code}]: {display_msg}"),
         None => format!("error: {display_msg}"),
     });
-    let (lines, truncated) = collect_rendered(msg);
-    (
-        FailureHints {
+    field_clipped |= anchor_clipped;
+    let (lines, rendered_truncated, bad_input) = collect_rendered(msg);
+    ExtractedCompilerMessage {
+        hints: FailureHints {
             error_code,
             primary_file,
             line_number,
@@ -434,12 +452,13 @@ fn extract_compiler_message(
         lines,
         raw_msg,
         summary_text,
-        truncated,
+        rendered_truncated,
         field_clipped,
-    )
+        bad_input: bad_input || msg_has_ctrl,
+    }
 }
 
-fn cap_anchor(text: String) -> String {
-    let (s, _) = truncate_utf8(&text, MAX_ANCHOR_TEXT_BYTES);
-    s.to_owned()
+fn cap_anchor(text: String) -> (String, bool) {
+    let (s, clipped) = truncate_utf8(&text, MAX_ANCHOR_TEXT_BYTES);
+    (s.to_owned(), clipped)
 }

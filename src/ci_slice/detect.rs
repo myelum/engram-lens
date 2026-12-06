@@ -1,4 +1,4 @@
-//! Warning-block tracking and unified failure anchor classification.
+//! Warning-prefix checks and unified failure anchor classification.
 
 use super::green::parse_ascii_u64;
 use std::ops::Range;
@@ -56,127 +56,12 @@ impl AnchorMatch {
     }
 }
 
-/// Strict classification of rustc/clippy warning-block continuation lines.
-/// Arbitrary `= note:` / `= help:` / `-->` / `|` text returns `None` so it is
-/// counted as unexplained and can never be masked by a subsequent green signal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WarningContinuation {
-    None,
-    /// Validated `--> <path>:<line>:<col>` span header.
-    Location,
-    /// Validated rustc gutter (`|`, caret/diff annotation, or numbered source line).
-    SpanGutter,
-    /// Strictly validated rustc/clippy `= note:` / `= help:` boilerplate.
-    StrictNote,
-}
-
 pub(crate) fn is_warning_start(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("warning:")
         || t.starts_with("warning[")
         || t.starts_with("##[warning]")
         || t.starts_with("::warning")
-}
-
-pub(crate) fn classify_warning_continuation(line: &str) -> WarningContinuation {
-    let t = line.trim();
-    if t.is_empty() {
-        return WarningContinuation::None;
-    }
-    if let Some(rest) = t.strip_prefix("--> ") {
-        return if is_valid_diag_location(rest) {
-            WarningContinuation::Location
-        } else {
-            WarningContinuation::None
-        };
-    }
-    if let Some(after_bar) = t.strip_prefix('|') {
-        let rest = after_bar.trim_start();
-        let valid_gutter = rest.is_empty()
-            || rest
-                .as_bytes()
-                .first()
-                .is_some_and(|b| matches!(b, b'^' | b'~' | b'-' | b'+' | b'_'));
-        return if valid_gutter {
-            WarningContinuation::SpanGutter
-        } else {
-            WarningContinuation::None
-        };
-    }
-    let digits_end = t.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_end > 0 {
-        let after = t[digits_end..].trim_start();
-        if after == "|" || after.starts_with("| ") {
-            return WarningContinuation::SpanGutter;
-        }
-    }
-    if is_strict_warning_note_or_help(t) {
-        return WarningContinuation::StrictNote;
-    }
-    WarningContinuation::None
-}
-
-fn is_valid_diag_location(rest: &str) -> bool {
-    if rest.is_empty() || rest.contains(char::is_whitespace) {
-        return false;
-    }
-    let Some((before_col, col_s)) = rest.rsplit_once(':') else {
-        return false;
-    };
-    let Some((path, line_s)) = before_col.rsplit_once(':') else {
-        return false;
-    };
-    !path.is_empty()
-        && parse_ascii_u64(line_s).is_some()
-        && parse_ascii_u64(col_s).is_some()
-        && path.bytes().all(|b| b > 0x20 && b != 0x7f)
-}
-
-fn is_strict_warning_note_or_help(t: &str) -> bool {
-    if t == "= note: the lint level is defined here" {
-        return true;
-    }
-    if let Some(inner) = t
-        .strip_prefix("= note: `#[warn(")
-        .and_then(|s| s.strip_suffix(")]` on by default"))
-    {
-        return is_valid_lint_name(inner);
-    }
-    if let Some(inner) = t
-        .strip_prefix("= note: requested on the command line with `-W ")
-        .and_then(|s| s.strip_suffix('`'))
-    {
-        return is_valid_lint_name(inner);
-    }
-    if let Some(rest) = t.strip_prefix("= note: `-W ")
-        && let Some((lint, implied)) = rest.split_once("` implied by `-W ")
-        && let Some(by_lint) = implied.strip_suffix('`')
-    {
-        return is_valid_lint_name(lint) && is_valid_lint_name(by_lint);
-    }
-    if let Some(rest) = t.strip_prefix("= note: this warning originates in the macro `")
-        && let Some((mac, tail)) = rest.split_once('`')
-    {
-        return is_valid_lint_name(mac)
-            && (tail.is_empty()
-                || tail == " (in Nightly builds, run with -Z macro-backtrace for more info)");
-    }
-    if let Some(url_tail) = t.strip_prefix(
-        "= help: for further information visit https://rust-lang.github.io/rust-clippy/",
-    ) {
-        return !url_tail.is_empty()
-            && !url_tail.contains(char::is_whitespace)
-            && url_tail.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'#')
-            });
-    }
-    false
-}
-
-fn is_valid_lint_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
 /// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.
@@ -425,7 +310,7 @@ fn find_nonzero_os_error_span(t: &str) -> Option<Range<usize>> {
     None
 }
 
-fn find_positive_count_span(line: &str, keyword: &str) -> Option<Range<usize>> {
+pub(crate) fn find_positive_count_span(line: &str, keyword: &str) -> Option<Range<usize>> {
     let mut prev: Option<(usize, usize, &str)> = None;
     for (start, end, tok) in ascii_alnum_spans(line) {
         let matches_kw = tok.eq_ignore_ascii_case(keyword)
@@ -462,42 +347,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warning_continuation_rejects_unvalidated_note_help_and_gutter_text() {
+    fn warning_lines_are_not_classified_as_failure_anchors() {
+        assert!(is_warning_start("warning: unused variable"));
+        assert!(is_warning_start("  ##[warning]deprecated"));
+        assert_eq!(classify_anchor("warning: unused variable"), None);
         assert_eq!(
-            classify_warning_continuation("  --> src/read.rs:88:9"),
-            WarningContinuation::Location
-        );
-        assert_eq!(
-            classify_warning_continuation("  --> disk crashed"),
-            WarningContinuation::None
-        );
-        assert_eq!(
-            classify_warning_continuation("   |"),
-            WarningContinuation::SpanGutter
-        );
-        assert_eq!(
-            classify_warning_continuation("88 | let x = 0;"),
-            WarningContinuation::SpanGutter
-        );
-        assert_eq!(
-            classify_warning_continuation("   |     ^^^ help: prefix with `_`"),
-            WarningContinuation::SpanGutter
-        );
-        assert_eq!(
-            classify_warning_continuation("   | disk crashed"),
-            WarningContinuation::None
-        );
-        assert_eq!(
-            classify_warning_continuation("   = note: `#[warn(unused_variables)]` on by default"),
-            WarningContinuation::StrictNote
-        );
-        assert_eq!(
-            classify_warning_continuation("   = note: disk crashed"),
-            WarningContinuation::None
-        );
-        assert_eq!(
-            classify_warning_continuation("   = help: disk crashed"),
-            WarningContinuation::None
+            classify_anchor("error[E0308]: mismatched"),
+            Some("cargo_error")
         );
     }
 }

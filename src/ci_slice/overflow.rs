@@ -1,18 +1,20 @@
 //! Bounded-memory overflow tracker and structured failure-anchor harvester.
 //!
-//! Preserves pre-classified `(kind, text)` pairs directly from overflow segments so
-//! truncation or trimming never loses an already-identified anchor, and carries both
-//! the bounded head (256 B) and rolling tail (2–4 KiB) of every `\r`-delimited segment
-//! so two-part anchors survive arbitrarily long middle padding.
+//! Preserves pre-classified `(kind, text)` pairs directly from overflow segments using
+//! O(1)-memory streaming byte-state machines and a rolling 2–4 KiB tail window so
+//! two-part anchors survive arbitrary offsets and padding without synthetic fabrication.
 
 use super::{
     ansi::clean_single_segment,
     detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match},
     envelope::truncate_utf8,
+    overflow_stream::{
+        EscFilter, GhaExitMatcher, harvest_two_part_truncated, seg_prefix_is_warning,
+    },
 };
 
 const OVERFLOW_BOUNDARY_OVERLAP: usize = 128;
-const OVERFLOW_SEG_HEAD_BYTES: usize = 256;
+const OVERFLOW_SEG_PREFIX_BYTES: usize = 160;
 const OVERFLOW_TAIL_LIMIT: usize = 4 * 1024;
 const OVERFLOW_TAIL_KEEP: usize = 2 * 1024;
 const MAX_OVERFLOW_ANCHORS: usize = 4;
@@ -30,32 +32,34 @@ pub(crate) struct OverflowFinish {
     pub tail: Vec<u8>,
     pub had_ansi: bool,
     pub malformed_escape: bool,
+    pub stripped_control: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct OverflowTracker {
-    seg_head: Vec<u8>,
+    seg_prefix: Vec<u8>,
     seg_tail: Vec<u8>,
     seg_truncated: bool,
-    head_from_line_buf: bool,
+    saw_double_colon: bool,
+    prev_colon: bool,
+    esc: EscFilter,
+    gha: GhaExitMatcher,
     anchors: Vec<HarvestedAnchor>,
     had_ansi: bool,
     malformed_escape: bool,
+    stripped_control: bool,
 }
 
 impl OverflowTracker {
-    /// Initialize overflow state from the 16 KiB `line_buf`, capturing the head and
-    /// trailing boundary overlap of the active CR segment.
+    /// Initialize overflow state from the 16 KiB `line_buf`, seeding streaming matchers
+    /// across the entire active CR segment and retaining the boundary overlap in `seg_tail`.
     pub(crate) fn start_from_line_buf(&mut self, line_buf: &[u8]) {
         self.reset_all();
         let active_seg = match line_buf.iter().rposition(|&b| b == b'\r') {
             Some(pos) => &line_buf[pos + 1..],
             None => line_buf,
         };
-        let head_src = trim_leading_ascii_ws(active_seg);
-        let head_len = head_src.len().min(OVERFLOW_SEG_HEAD_BYTES);
-        self.seg_head.extend_from_slice(&head_src[..head_len]);
-        self.head_from_line_buf = true;
+        self.feed_stream_bytes(active_seg, false);
         if active_seg.len() > OVERFLOW_BOUNDARY_OVERLAP {
             let overlap = active_seg.len() - OVERFLOW_BOUNDARY_OVERLAP;
             self.seg_tail.extend_from_slice(&active_seg[overlap..]);
@@ -76,7 +80,7 @@ impl OverflowTracker {
         while let Some(part) = parts.next() {
             self.append_to_segment(part);
             if parts.peek().is_some() {
-                self.harvest_current_segment();
+                self.harvest_current_segment(true);
                 self.reset_segment();
             }
         }
@@ -84,49 +88,83 @@ impl OverflowTracker {
 
     /// Finalize the current overflowing line and return all harvested anchors + final tail.
     pub(crate) fn finish(&mut self) -> OverflowFinish {
-        self.harvest_current_segment();
+        self.harvest_current_segment(true);
         let out = OverflowFinish {
             anchors: std::mem::take(&mut self.anchors),
             tail: std::mem::take(&mut self.seg_tail),
             had_ansi: self.had_ansi,
             malformed_escape: self.malformed_escape,
+            stripped_control: self.stripped_control,
         };
         self.reset_all();
         out
     }
 
     fn reset_segment(&mut self) {
-        self.seg_head.clear();
+        self.seg_prefix.clear();
         self.seg_tail.clear();
         self.seg_truncated = false;
-        self.head_from_line_buf = false;
+        self.saw_double_colon = false;
+        self.prev_colon = false;
+        self.esc.reset_segment();
+        self.gha.reset();
     }
 
     fn reset_all(&mut self) {
         self.reset_segment();
+        self.esc = EscFilter::default();
         self.anchors.clear();
         self.had_ansi = false;
         self.malformed_escape = false;
+        self.stripped_control = false;
+    }
+
+    fn feed_stream_bytes(&mut self, bytes: &[u8], emit: bool) {
+        for &b in bytes {
+            let seg_prefix = &mut self.seg_prefix;
+            let saw_cc = &mut self.saw_double_colon;
+            let prev_c = &mut self.prev_colon;
+            let gha = &mut self.gha;
+            let anchors = &mut self.anchors;
+            self.esc.feed_byte(b, |clean_b| {
+                if seg_prefix.len() < OVERFLOW_SEG_PREFIX_BYTES
+                    && (!seg_prefix.is_empty() || !matches!(clean_b, b' ' | b'\t'))
+                {
+                    seg_prefix.push(clean_b);
+                }
+                if clean_b == b':' {
+                    if *prev_c {
+                        *saw_cc = true;
+                    }
+                    *prev_c = true;
+                } else {
+                    *prev_c = false;
+                }
+                if let Some(text) = gha.feed_byte(clean_b)
+                    && emit
+                    && !seg_prefix_is_warning(seg_prefix)
+                {
+                    record_overflow_anchor(
+                        anchors,
+                        HarvestedAnchor {
+                            kind: "gha_error",
+                            text,
+                        },
+                    );
+                }
+            });
+        }
     }
 
     fn append_to_segment(&mut self, part: &[u8]) {
         if part.is_empty() {
             return;
         }
-        if self.seg_head.len() < OVERFLOW_SEG_HEAD_BYTES {
-            let src = if self.seg_head.is_empty() {
-                trim_leading_ascii_ws(part)
-            } else {
-                part
-            };
-            let need = OVERFLOW_SEG_HEAD_BYTES - self.seg_head.len();
-            let take = need.min(src.len());
-            self.seg_head.extend_from_slice(&src[..take]);
-        }
+        self.feed_stream_bytes(part, true);
         for chunk in part.chunks(OVERFLOW_TAIL_KEEP) {
             self.seg_tail.extend_from_slice(chunk);
             if self.seg_tail.len() > OVERFLOW_TAIL_LIMIT {
-                self.harvest_current_segment();
+                self.harvest_current_segment(false);
                 let mut drop_len = self.seg_tail.len() - OVERFLOW_TAIL_KEEP;
                 let max_nudge = (drop_len + 3).min(self.seg_tail.len());
                 while drop_len < max_nudge && (self.seg_tail[drop_len] & 0b1100_0000) == 0b1000_0000
@@ -139,7 +177,25 @@ impl OverflowTracker {
         }
     }
 
-    fn harvest_current_segment(&mut self) {
+    fn harvest_current_segment(&mut self, is_segment_end: bool) {
+        if is_segment_end {
+            self.esc.finish_segment();
+            if let Some(text) = self.gha.finish()
+                && !seg_prefix_is_warning(&self.seg_prefix)
+            {
+                record_overflow_anchor(
+                    &mut self.anchors,
+                    HarvestedAnchor {
+                        kind: "gha_error",
+                        text,
+                    },
+                );
+            }
+        }
+        self.had_ansi |= self.esc.had_ansi;
+        self.malformed_escape |= self.esc.malformed_escape;
+        self.stripped_control |= self.esc.stripped_control;
+
         if self.seg_tail.is_empty() {
             return;
         }
@@ -147,17 +203,17 @@ impl OverflowTracker {
         let tail_clean = clean_single_segment(&tail_lossy);
         self.had_ansi |= tail_clean.had_ansi;
         self.malformed_escape |= tail_clean.malformed_escape;
+        self.stripped_control |= tail_clean.stripped_control;
 
-        if self.seg_truncated && !self.seg_head.is_empty() {
-            let head_lossy = String::from_utf8_lossy(&self.seg_head);
-            let head_clean = clean_single_segment(&head_lossy);
-            self.had_ansi |= head_clean.had_ansi;
-            self.malformed_escape |= head_clean.malformed_escape;
-            if !self.head_from_line_buf || classify_anchor_match(&head_clean.text).is_none() {
-                let combined = format!("{} {}", head_clean.text, tail_clean.text);
-                for anchor in harvest_overflow_segment(&combined, MAX_OVERFLOW_SNIPPET_BYTES) {
-                    record_overflow_anchor(&mut self.anchors, anchor);
-                }
+        if self.seg_truncated {
+            for anchor in harvest_two_part_truncated(
+                &self.seg_prefix,
+                self.saw_double_colon,
+                &tail_clean.text,
+                is_segment_end,
+                MAX_OVERFLOW_SNIPPET_BYTES,
+            ) {
+                record_overflow_anchor(&mut self.anchors, anchor);
             }
         }
 
@@ -165,17 +221,6 @@ impl OverflowTracker {
             record_overflow_anchor(&mut self.anchors, anchor);
         }
     }
-}
-
-fn trim_leading_ascii_ws(mut bytes: &[u8]) -> &[u8] {
-    while let Some(&b) = bytes.first() {
-        if matches!(b, b' ' | b'\t') {
-            bytes = &bytes[1..];
-        } else {
-            break;
-        }
-    }
-    bytes
 }
 
 fn record_overflow_anchor(anchors: &mut Vec<HarvestedAnchor>, candidate: HarvestedAnchor) {

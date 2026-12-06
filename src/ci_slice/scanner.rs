@@ -2,12 +2,10 @@
 
 use super::{
     Anchor, HARD_MAX_SLICE_LINES, RetainedLine, ScanOutput,
-    ansi::clean_line_segments,
+    ansi::{CleanSegment, clean_line_segments},
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
-    detect::{
-        WarningContinuation, classify_anchor, classify_warning_continuation, is_warning_start,
-    },
+    detect::classify_anchor,
     envelope::truncate_utf8,
     green::is_green_signal,
     hints::HintExtractor,
@@ -42,6 +40,7 @@ pub(crate) struct Scanner {
     cr_segments_clipped: bool,
     ansi_stripped: bool,
     malformed_escape: bool,
+    stripped_control: bool,
     cargo: CargoJsonTracker,
     hints: HintExtractor,
     anchors: Vec<Anchor>,
@@ -49,13 +48,11 @@ pub(crate) struct Scanner {
     retained_head: Vec<RetainedLine>,
     retained_tail: VecDeque<RetainedLine>,
     retained_dropped: usize,
-    last_retained_line: usize,
+    last_retained_pos: (usize, usize),
     post_context_left: usize,
     green_tail: VecDeque<RetainedLine>,
     unknown_tail: VecDeque<RetainedLine>,
     completed_clean: bool,
-    in_warning_block: bool,
-    in_warning_span: bool,
     unexplained_lines: usize,
 }
 
@@ -126,7 +123,7 @@ impl Scanner {
         let overflow_finish = had_overflow.then(|| self.overflow.finish());
 
         if self.line_buf.is_empty() && !had_overflow {
-            self.handle_blank_line(line_no);
+            self.handle_blank_line(line_no, 0);
             return;
         }
 
@@ -150,30 +147,39 @@ impl Scanner {
         self.line_buf.clear();
         self.ansi_stripped |= cleaned.had_ansi;
         self.malformed_escape |= cleaned.malformed_escape;
+        self.stripped_control |= cleaned.stripped_control;
         self.cr_segments_clipped |= cleaned.cr_segments_clipped;
 
+        let base_seg_idx = cleaned.segments.len();
         if self.handle_cargo_result(line_no, cargo_res, &cleaned.segments) {
             if let Some(done) = overflow_finish {
-                self.process_overflow_segments(line_no, done);
+                self.process_overflow_segments(line_no, base_seg_idx, done);
             }
             return;
         }
-        for seg in cleaned.segments {
-            self.process_plain_segment(line_no, seg);
+        for (seg_idx, seg) in cleaned.segments.into_iter().enumerate() {
+            self.process_plain_segment(line_no, seg_idx, seg);
         }
         if let Some(done) = overflow_finish {
-            self.process_overflow_segments(line_no, done);
+            self.process_overflow_segments(line_no, base_seg_idx, done);
         }
     }
 
-    fn process_overflow_segments(&mut self, line_no: usize, done: OverflowFinish) {
+    fn process_overflow_segments(
+        &mut self,
+        line_no: usize,
+        mut seg_idx: usize,
+        done: OverflowFinish,
+    ) {
         self.ansi_stripped |= done.had_ansi;
         self.malformed_escape |= done.malformed_escape;
+        self.stripped_control |= done.stripped_control;
         if !done.anchors.is_empty() {
             for HarvestedAnchor { kind, text } in done.anchors {
                 if !text.trim().is_empty() {
                     self.non_ws_lines += 1;
-                    self.handle_anchor_line(kind, line_no, text);
+                    self.handle_anchor_line(kind, line_no, seg_idx, text);
+                    seg_idx += 1;
                 }
             }
             return;
@@ -183,19 +189,27 @@ impl Scanner {
             let cleaned = clean_line_segments(&lossy);
             self.ansi_stripped |= cleaned.had_ansi;
             self.malformed_escape |= cleaned.malformed_escape;
+            self.stripped_control |= cleaned.stripped_control;
             self.cr_segments_clipped |= cleaned.cr_segments_clipped;
             for seg in cleaned.segments {
-                let (capped, _) = truncate_utf8(&seg, 512);
+                let (capped, _) = truncate_utf8(&seg.text, 512);
                 if !capped.trim().is_empty() {
-                    self.process_plain_segment(line_no, capped.to_owned());
+                    self.process_plain_segment(
+                        line_no,
+                        seg_idx,
+                        CleanSegment {
+                            text: capped.to_owned(),
+                            malformed_escape: seg.malformed_escape,
+                            stripped_control: seg.stripped_control,
+                        },
+                    );
+                    seg_idx += 1;
                 }
             }
         }
     }
 
-    fn handle_blank_line(&mut self, line_no: usize) {
-        self.in_warning_block = false;
-        self.in_warning_span = false;
+    fn handle_blank_line(&mut self, line_no: usize, seg_idx: usize) {
         if self.post_context_left > 0 {
             self.post_context_left -= 1;
             if self
@@ -203,7 +217,7 @@ impl Scanner {
                 .last()
                 .is_some_and(|l| !l.text.is_empty())
             {
-                self.push_retained(RetainedLine::plain(line_no, String::new()));
+                self.push_retained(RetainedLine::plain(line_no, seg_idx, String::new()));
             }
         }
     }
@@ -212,7 +226,7 @@ impl Scanner {
         &mut self,
         line_no: usize,
         res: CargoLineResult,
-        segments: &[String],
+        segments: &[CleanSegment],
     ) -> bool {
         match res {
             CargoLineResult::PlainText => false,
@@ -232,6 +246,7 @@ impl Scanner {
                     let capped = self.cap_retained(rline);
                     self.push_retained(RetainedLine {
                         line_no,
+                        seg_idx: i,
                         text: capped,
                         priority: if i == 0 { priority } else { 0 },
                     });
@@ -242,9 +257,11 @@ impl Scanner {
                 self.non_ws_lines += 1;
                 self.completed_clean = false;
                 self.unexplained_lines += 1;
-                let text = self.cap_retained(segments.first().cloned().unwrap_or_default());
+                let text =
+                    self.cap_retained(segments.first().map(|s| s.text.clone()).unwrap_or_default());
                 let item = RetainedLine {
                     line_no,
+                    seg_idx: 0,
                     text,
                     priority: 2,
                 };
@@ -256,35 +273,44 @@ impl Scanner {
         }
     }
 
-    fn process_plain_segment(&mut self, line_no: usize, text: String) {
-        if text.trim().is_empty() {
-            self.handle_blank_line(line_no);
+    fn process_plain_segment(&mut self, line_no: usize, seg_idx: usize, seg: CleanSegment) {
+        if seg.text.trim().is_empty() {
+            self.handle_blank_line(line_no, seg_idx);
             return;
         }
         self.non_ws_lines += 1;
-        if let Some(kind) = classify_anchor(&text) {
-            self.handle_anchor_line(kind, line_no, text);
+        if let Some(kind) = classify_anchor(&seg.text) {
+            self.handle_anchor_line(kind, line_no, seg_idx, seg.text);
             return;
         }
+        let anomaly = seg.stripped_control || seg.malformed_escape;
         if self.post_context_left > 0 {
             self.post_context_left -= 1;
-            self.hints.feed_line(&text);
-            if !is_noise_line(&text) {
-                let capped = self.cap_retained(text.clone());
-                self.push_retained(RetainedLine::plain(line_no, capped));
+            self.hints.feed_line(&seg.text);
+            if anomaly || !is_noise_line(&seg.text) {
+                let capped = self.cap_retained(seg.text.clone());
+                self.push_retained(RetainedLine::plain(line_no, seg_idx, capped));
             }
         }
-        self.classify_non_anchor(line_no, text);
+        if anomaly {
+            self.record_unexplained(line_no, seg_idx, seg.text);
+        } else {
+            self.classify_non_anchor(line_no, seg_idx, seg.text);
+        }
     }
 
-    fn handle_anchor_line(&mut self, kind: &'static str, line_no: usize, text: String) {
-        self.in_warning_block = false;
-        self.in_warning_span = false;
+    fn handle_anchor_line(
+        &mut self,
+        kind: &'static str,
+        line_no: usize,
+        seg_idx: usize,
+        text: String,
+    ) {
         self.completed_clean = false;
         self.push_anchor(kind, line_no, text.trim());
         let pending: Vec<RetainedLine> = self.pre_context.drain(..).collect();
         for prev in pending {
-            if prev.line_no > self.last_retained_line {
+            if (prev.line_no, prev.seg_idx) > self.last_retained_pos {
                 self.hints.feed_line(&prev.text);
                 self.push_retained(prev);
             }
@@ -293,61 +319,40 @@ impl Scanner {
         let capped = self.cap_retained(text);
         self.push_retained(RetainedLine {
             line_no,
+            seg_idx,
             text: capped,
             priority: 3,
         });
         self.post_context_left = CONTEXT_AFTER;
     }
 
-    /// P0-1: classify the FULL bounded line BEFORE shortening it to 1 KiB for retention.
-    fn classify_non_anchor(&mut self, line_no: usize, text: String) {
-        if is_warning_start(&text) {
-            self.in_warning_block = true;
-            self.in_warning_span = false;
-            self.completed_clean = false;
-            let item = RetainedLine::plain(line_no, self.cap_retained(text));
-            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-        } else if is_green_signal(&text) {
-            self.in_warning_block = false;
-            self.in_warning_span = false;
+    /// Classify the FULL bounded line BEFORE shortening it to 1 KiB for retention.
+    /// Plain-text warnings and warning continuations contain unvalidated text and always
+    /// go to `record_unexplained` so they never resolve `clean` (`stage0_resolved: true`).
+    fn classify_non_anchor(&mut self, line_no: usize, seg_idx: usize, text: String) {
+        if is_green_signal(&text) {
             self.completed_clean = true;
-            let item = RetainedLine::plain(line_no, self.cap_retained(text));
+            let item = RetainedLine::plain(line_no, seg_idx, self.cap_retained(text));
             push_ring(&mut self.green_tail, item.clone(), 3);
             push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
         } else if is_noise_line(&text) {
-            self.in_warning_block = false;
-            self.in_warning_span = false;
             self.completed_clean = false;
-        } else if self.in_warning_block {
-            match classify_warning_continuation(&text) {
-                WarningContinuation::Location => {
-                    self.in_warning_span = true;
-                    let item = RetainedLine::plain(line_no, self.cap_retained(text));
-                    push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-                }
-                WarningContinuation::SpanGutter if self.in_warning_span => {
-                    let item = RetainedLine::plain(line_no, self.cap_retained(text));
-                    push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-                }
-                WarningContinuation::StrictNote => {
-                    let item = RetainedLine::plain(line_no, self.cap_retained(text));
-                    push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-                }
-                _ => self.record_unexplained(line_no, text),
-            }
         } else {
-            self.record_unexplained(line_no, text);
+            self.record_unexplained(line_no, seg_idx, text);
         }
     }
 
-    fn record_unexplained(&mut self, line_no: usize, text: String) {
-        self.in_warning_block = false;
-        self.in_warning_span = false;
+    fn record_unexplained(&mut self, line_no: usize, seg_idx: usize, text: String) {
         self.completed_clean = false;
         self.unexplained_lines += 1;
-        let item = RetainedLine::plain(line_no, self.cap_retained(text));
+        let item = RetainedLine::plain(line_no, seg_idx, self.cap_retained(text));
         push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
-        push_ring(&mut self.pre_context, item, CONTEXT_BEFORE);
+        if let Some(evicted) = push_ring(&mut self.pre_context, item, CONTEXT_BEFORE)
+            && evicted.line_no == line_no
+            && (evicted.line_no, evicted.seg_idx) > self.last_retained_pos
+        {
+            self.cr_segments_clipped = true;
+        }
     }
 
     fn cap_retained(&mut self, text: String) -> String {
@@ -368,13 +373,13 @@ impl Scanner {
     }
 
     fn push_retained(&mut self, item: RetainedLine) {
-        let gap = if self.last_retained_line > 0 && item.line_no > self.last_retained_line + 1 {
-            Some(item.line_no - self.last_retained_line - 1)
+        let gap = if self.last_retained_pos.0 > 0 && item.line_no > self.last_retained_pos.0 + 1 {
+            Some(item.line_no - self.last_retained_pos.0 - 1)
         } else {
             None
         };
         if item.line_no > 0 {
-            self.last_retained_line = item.line_no;
+            self.last_retained_pos = (item.line_no, item.seg_idx);
         }
         if self.retained_head.len() < MAX_RETAINED_HEAD {
             if let Some(skipped) = gap {
@@ -414,12 +419,14 @@ impl Scanner {
             plain_field_clipped,
             ansi_stripped: self.ansi_stripped,
             malformed_escape: self.malformed_escape,
+            stripped_control: self.stripped_control,
             completed_clean: self.completed_clean,
             unexplained_lines: self.unexplained_lines,
             input_sha256: self.sha.finish(),
             cargo_final: self.cargo.finalize(
                 input_truncated,
                 self.malformed_escape,
+                self.stripped_control,
                 self.cr_segments_clipped,
             ),
             plain_hints,
@@ -455,9 +462,12 @@ fn collect_retained(
     (out, overflowed)
 }
 
-fn push_ring<T>(ring: &mut VecDeque<T>, item: T, cap: usize) {
-    if ring.len() >= cap {
-        ring.pop_front();
-    }
+fn push_ring<T>(ring: &mut VecDeque<T>, item: T, cap: usize) -> Option<T> {
+    let evicted = if ring.len() >= cap {
+        ring.pop_front()
+    } else {
+        None
+    };
     ring.push_back(item);
+    evicted
 }

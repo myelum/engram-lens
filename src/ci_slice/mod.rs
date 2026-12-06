@@ -15,6 +15,7 @@ mod io_stream;
 mod json_parse;
 mod noise;
 mod overflow;
+mod overflow_stream;
 mod scanner;
 mod sha256;
 
@@ -71,21 +72,23 @@ pub(crate) struct FailureHints {
 #[derive(Clone, Debug)]
 pub(crate) struct RetainedLine {
     pub line_no: usize,
+    pub seg_idx: usize,
     pub text: String,
     pub priority: u8,
 }
 
 impl RetainedLine {
-    pub(crate) fn plain(line_no: usize, text: String) -> Self {
+    pub(crate) fn plain(line_no: usize, seg_idx: usize, text: String) -> Self {
         Self {
             line_no,
+            seg_idx,
             text,
             priority: 0,
         }
     }
 
     pub(crate) fn marker(text: String) -> Self {
-        Self::plain(0, text)
+        Self::plain(0, 0, text)
     }
 }
 
@@ -149,6 +152,7 @@ pub(crate) struct ScanOutput {
     pub plain_field_clipped: bool,
     pub ansi_stripped: bool,
     pub malformed_escape: bool,
+    pub stripped_control: bool,
     pub completed_clean: bool,
     pub unexplained_lines: usize,
     pub input_sha256: String,
@@ -233,6 +237,7 @@ fn assemble_result(
                         resolved_clipped |= was_clipped;
                         RetainedLine {
                             line_no: anchor_line,
+                            seg_idx: i,
                             text: clipped_text,
                             priority: if i == 0 { 3 } else { 0 },
                         }
@@ -275,6 +280,7 @@ fn assemble_result(
             CargoFinal::NotCargo => {
                 let clean_ok = !input_truncated
                     && !scan.malformed_escape
+                    && !scan.stripped_control
                     && !scan.cr_segments_clipped
                     && !scan.plain_field_clipped;
                 if scan.non_ws_lines == 0 && clean_ok {
@@ -362,13 +368,13 @@ fn merge_mixed_lines(
     for mut u in unknown {
         if !combined
             .iter()
-            .any(|r| r.line_no == u.line_no && r.text == u.text)
+            .any(|r| r.line_no == u.line_no && r.seg_idx == u.seg_idx && r.text == u.text)
         {
             u.priority = u.priority.max(1);
             combined.push(u);
         }
     }
-    combined.sort_by_key(|l| l.line_no);
+    combined.sort_by_key(|l| (l.line_no, l.seg_idx));
     let capped = combined.len() > 520;
     if capped {
         combined.truncate(520);

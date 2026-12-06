@@ -141,8 +141,8 @@ fn ci_slice_archetype_2_winvm_error_sharing_violation() {
 }
 
 #[test]
-fn ci_slice_archetype_3_green_log_with_harmless_warning_is_stage0_clean() {
-    let log = "\
+fn ci_slice_archetype_3_warning_defers_to_stage1_and_warning_free_green_is_clean() {
+    let warn_log = "\
 \x1b[1;32m   Compiling\x1b[0m engram-lens v0.4.0 (/workspace/engram-lens)\n\
 \x1b[1;33mwarning\x1b[0m: unused variable: `error_count`\n\
   --> src/read.rs:88:9\n\
@@ -160,19 +160,40 @@ test capture::tests::prefix_ok ... ok\n\
 test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\
      Summary [   0.250s] 80 tests run: 80 passed, 0 failed, 0 skipped\n";
 
-    let out = run_stdin(&["ci-slice", "--format", "ir"], log.as_bytes());
+    let out = run_stdin(&["ci-slice", "--format", "ir"], warn_log.as_bytes());
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(jq_eval(&stdout, ".stage0_resolved"), "true");
-    assert_eq!(jq_eval(&stdout, ".outcome"), "clean");
+    // Plain-text warnings & source gutters contain arbitrary unvalidated text and must never
+    // short-circuit clean in Stage 0; they defer cleanly to Stage 1 with all-null failure hints.
+    assert_eq!(jq_eval(&stdout, ".stage0_resolved"), "false");
+    assert_eq!(jq_eval(&stdout, ".outcome"), "unknown");
     assert_eq!(jq_eval(&stdout, ".failure.error_code"), "null");
     assert_eq!(jq_eval(&stdout, ".failure.primary_file"), "null");
     assert_eq!(jq_eval(&stdout, ".failure.line_number"), "null");
     assert_eq!(jq_eval(&stdout, ".failure.failing_test"), "null");
+    assert!(jq_eval(&stdout, ".window").contains("unused variable"));
+
+    let clean_log = "\
+\x1b[1;32m   Compiling\x1b[0m engram-lens v0.4.0 (/workspace/engram-lens)\n\
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.24s\n\
+     Running unittests src/main.rs\n\
+running 12 tests\n\
+test capture::tests::prefix_ok ... ok\n\
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\
+     Summary [   0.250s] 80 tests run: 80 passed, 0 failed, 0 skipped\n";
+    let clean_out = run_stdin(&["ci-slice", "--format", "ir"], clean_log.as_bytes());
+    assert!(clean_out.status.success());
+    let clean_s = String::from_utf8(clean_out.stdout).unwrap();
+    assert_eq!(jq_eval(&clean_s, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&clean_s, ".outcome"), "clean");
+    assert_eq!(jq_eval(&clean_s, ".failure.error_code"), "null");
+    assert_eq!(jq_eval(&clean_s, ".failure.primary_file"), "null");
+    assert_eq!(jq_eval(&clean_s, ".failure.line_number"), "null");
+    assert_eq!(jq_eval(&clean_s, ".failure.failing_test"), "null");
 }
 
 #[test]
@@ -1324,8 +1345,10 @@ fn ci_slice_r7_all_seven_ci_slice_regression_cases() {
         valid_clippy_warn.as_bytes(),
     );
     let scw = String::from_utf8(out_cw.stdout).unwrap();
-    assert_eq!(jq_eval(&scw, ".stage0_resolved"), "true");
-    assert_eq!(jq_eval(&scw, ".outcome"), "clean");
+    assert_eq!(jq_eval(&scw, ".stage0_resolved"), "false");
+    assert_eq!(jq_eval(&scw, ".outcome"), "unknown");
+    assert_eq!(jq_eval(&scw, ".failure.error_code"), "null");
+    assert!(jq_eval(&scw, ".window").contains("needless_return"));
 
     // R7 P1-4: Long (>6 KiB) two-part anchor survives across overflow rolling drains.
     let mut long_test = vec![b'x'; 16_384];
@@ -1405,4 +1428,136 @@ fn ci_slice_r7_all_seven_ci_slice_regression_cases() {
         assert_eq!(jq_eval(&s, ".stage0_resolved"), "true", "{ok_nx:?}");
         assert_eq!(jq_eval(&s, ".outcome"), "clean", "{ok_nx:?}");
     }
+}
+
+#[test]
+fn ci_slice_r8_all_seven_regression_cases() {
+    // R8 P0-1: Warning gutters (numbered source & caret lines) NEVER resolve clean.
+    for warn_sample in [
+        "warning: benign\n  --> src/lib.rs:1:1\n1 | disk crashed\nEXIT_CODE=0\n",
+        "warning: benign\n  --> src/lib.rs:1:1\n  | ^ disk crashed\nEXIT_CODE=0\n",
+        "warning: disk crashed\nEXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], warn_sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{warn_sample:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{warn_sample:?}");
+        assert!(
+            jq_eval(&s, ".window").contains("disk crashed"),
+            "lost warning content for {warn_sample:?}: {s}"
+        );
+    }
+
+    // R8 P0-2: Stripped raw control bytes (NUL, DEL, BEL outside OSC) block clean resolution.
+    for ctrl_sample in [
+        b"Compiling foo v1.2.3 (/tmp\x00disk)\nEXIT_CODE=0\n".as_slice(),
+        b"Compiling foo v1.2.3 (/tmp\x00disk)\rEXIT_CODE=0\n".as_slice(),
+        b"Compiling foo v1.2.3 (/tmp\x7fdisk)\nEXIT_CODE=0\n".as_slice(),
+        b"Compiling foo v1.2.3 (/tmp\x07disk)\nEXIT_CODE=0\n".as_slice(),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], ctrl_sample);
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{ctrl_sample:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{ctrl_sample:?}");
+    }
+
+    // R8 P1-3: Overflow streaming matcher catches GHA exit code past byte 256 (ASCII & UTF-8 prefix).
+    let mut gha_ascii = vec![b'x'; 16_384];
+    gha_ascii.push(b'\r');
+    gha_ascii.extend_from_slice(&vec![b'x'; 300]);
+    gha_ascii.extend_from_slice(b"Process completed with exit code ");
+    gha_ascii.extend_from_slice(&vec![b' '; 6_000]);
+    gha_ascii.extend_from_slice(b"1.\n");
+
+    let mut gha_utf8 = vec![b'x'; 16_384];
+    gha_utf8.push(b'\r');
+    gha_utf8.extend_from_slice("é".repeat(200).as_bytes());
+    gha_utf8.extend_from_slice(b"Process completed with exit code ");
+    gha_utf8.extend_from_slice(&vec![b' '; 6_000]);
+    gha_utf8.extend_from_slice(b"1.\n");
+
+    for (label, payload) in [("ascii_300", &gha_ascii), ("utf8_200", &gha_utf8)] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], payload);
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(jq_eval(&s, ".anchors[0].kind"), "gha_error", "{label}: {s}");
+        assert!(
+            jq_eval(&s, ".window").contains("Process completed with exit code 1."),
+            "{label}: {s}"
+        );
+    }
+
+    // R8 P1-4: Intervening non-whitespace (`NOT_A_CODE`) MUST NOT fabricate `gha_error`.
+    let mut gha_fake = vec![b'x'; 16_384];
+    gha_fake.extend_from_slice(b"\rProcess completed with exit code ");
+    gha_fake.extend_from_slice(&vec![b' '; 300]);
+    gha_fake.extend_from_slice(b"NOT_A_CODE");
+    gha_fake.extend_from_slice(&vec![b' '; 6_000]);
+    gha_fake.extend_from_slice(b"1.\n");
+    let out_fake = run_stdin(&["ci-slice", "--format", "ir"], &gha_fake);
+    assert!(out_fake.status.success());
+    let sfake = String::from_utf8(out_fake.stdout).unwrap();
+    assert_eq!(jq_eval(&sfake, ".outcome"), "unknown", "{sfake}");
+    assert_eq!(jq_eval(&sfake, ".anchors | length"), "0", "{sfake}");
+
+    // R8 P1-5: Cargo JSON `rendered` retains ALL CR segments in order (and flags truncation if capped).
+    let cargo_cr = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error: first\\rerror: second\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    let out_ccr = run_stdin(&["ci-slice", "--format", "ir"], cargo_cr.as_bytes());
+    assert!(out_ccr.status.success());
+    let sccr = String::from_utf8(out_ccr.stdout).unwrap();
+    let win_ccr = jq_eval(&sccr, ".window");
+    assert_eq!(win_ccr, "error: first\nerror: second", "{sccr}");
+
+    // R8 P1-6: Plain-text CR segments preserve exact order and NEVER silently drop same-line context.
+    let multi_unexp = b"first unexpected\rsecond unexpected\rerror: final\n";
+    let out_mu = run_stdin(&["ci-slice", "--format", "ir"], multi_unexp);
+    assert!(out_mu.status.success());
+    let smu = String::from_utf8(out_mu.stdout).unwrap();
+    assert_eq!(
+        jq_eval(&smu, ".window"),
+        "first unexpected\nsecond unexpected\nerror: final",
+        "{smu}"
+    );
+    assert_eq!(jq_eval(&smu, ".stats.truncated"), "false");
+
+    let mixed_order = b"error: first\rmiddle unexpected\rerror: second\n";
+    let out_mo = run_stdin(&["ci-slice", "--format", "ir"], mixed_order);
+    let smo = String::from_utf8(out_mo.stdout).unwrap();
+    assert_eq!(
+        jq_eval(&smo, ".window"),
+        "error: first\nmiddle unexpected\nerror: second",
+        "{smo}"
+    );
+
+    // Overflowing pre_context (>4 unexplained CR segments on one physical line) flags window truncation.
+    let five_unexp = b"u1\ru2\ru3\ru4\ru5\rerror: final\n";
+    let out_5u = run_stdin(&["ci-slice", "--format", "ir"], five_unexp);
+    let s5u = String::from_utf8(out_5u.stdout).unwrap();
+    assert_eq!(jq_eval(&s5u, ".stats.truncated"), "true", "{s5u}");
+    assert!(
+        jq_eval(&s5u, ".stats.truncation_reasons | join(\",\")").contains("window"),
+        "{s5u}"
+    );
+
+    // R8 P1-7: 400-byte Cargo structured `message` clipped to 200B reports `field` truncation & unresolved.
+    let msg_400 = "m".repeat(400);
+    let cargo_400 = format!(
+        "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"message\":\"{msg_400}\",\"code\":{{\"code\":\"E0308\"}},\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}}],\"rendered\":\"error[E0308]: short\\n\"}}}}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"
+    );
+    let out_400 = run_stdin(&["ci-slice", "--format", "ir"], cargo_400.as_bytes());
+    assert!(out_400.status.success());
+    let s400 = String::from_utf8(out_400.stdout).unwrap();
+    assert_eq!(jq_eval(&s400, ".outcome"), "failure", "{s400}");
+    assert_eq!(jq_eval(&s400, ".stage0_resolved"), "false", "{s400}");
+    assert_eq!(jq_eval(&s400, ".stats.truncated"), "true", "{s400}");
+    assert!(
+        jq_eval(&s400, ".stats.truncation_reasons | join(\",\")").contains("field"),
+        "{s400}"
+    );
 }

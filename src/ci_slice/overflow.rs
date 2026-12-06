@@ -6,10 +6,11 @@
 
 use super::{
     ansi::strip_gha_timestamp,
-    detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match_bounded},
-    envelope::truncate_utf8,
+    detect::{EXCEPTIONS, classify_anchor_match_bounded},
     overflow_stream::{EscFilter, GhaExitMatcher},
-    two_part::{TwoPartTracker, harvest_two_part_truncated, seg_prefix_is_warning},
+    two_part::{
+        TwoPartTracker, extract_anchor_snippet, harvest_two_part_truncated, seg_prefix_is_warning,
+    },
 };
 
 const OVERFLOW_BOUNDARY_OVERLAP: usize = 128;
@@ -40,6 +41,7 @@ pub(crate) struct OverflowTracker {
     seg_tail: Vec<u8>,
     seg_clean_tail: String,
     seg_clean_tail_start: u64,
+    tail_prev_char: Option<char>,
     seg_truncated: bool,
     two_part: TwoPartTracker,
     esc: EscFilter,
@@ -110,6 +112,7 @@ impl OverflowTracker {
         self.seg_tail.clear();
         self.seg_clean_tail.clear();
         self.seg_clean_tail_start = 0;
+        self.tail_prev_char = None;
         self.seg_truncated = false;
         self.two_part.reset();
         self.esc.reset_segment();
@@ -134,6 +137,9 @@ impl OverflowTracker {
             && !self.seg_clean_tail.is_char_boundary(drop_len)
         {
             drop_len += 1;
+        }
+        if let Some(prev) = self.seg_clean_tail[..drop_len].chars().next_back() {
+            self.tail_prev_char = Some(prev);
         }
         self.seg_clean_tail.drain(..drop_len);
         self.seg_clean_tail_start = self.seg_clean_tail_start.saturating_add(drop_len as u64);
@@ -262,8 +268,12 @@ impl OverflowTracker {
         } else {
             self.seg_clean_tail.as_str()
         };
-        let harvested =
-            harvest_overflow_segment(harvest_text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES);
+        let harvested = harvest_overflow_segment(
+            harvest_text,
+            self.tail_prev_char,
+            is_segment_end,
+            MAX_OVERFLOW_SNIPPET_BYTES,
+        );
         if !self.seg_truncated {
             for anchor in &harvested {
                 self.two_part.clear_count_matches_for_kind(anchor.kind);
@@ -291,70 +301,10 @@ fn record_overflow_anchor(anchors: &mut Vec<HarvestedAnchor>, candidate: Harvest
     }
 }
 
-/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified anchor line,
-/// preserving both parts of two-part/end-anchored matches.
-pub(crate) fn extract_anchor_snippet(
-    cleaned: &str,
-    matched: &AnchorMatch,
-    max_len: usize,
-) -> String {
-    let t = cleaned.trim();
-    if t.len() <= max_len {
-        return t.to_owned();
-    }
-    if matched.anchor_at_end {
-        let suffix = &t[matched.span.start..matched.span.end];
-        let sep = "...";
-        let head_budget = max_len.saturating_sub(suffix.len() + sep.len());
-        let (head, _) = truncate_utf8(t, head_budget.min(matched.span.start));
-        return format!("{head}{sep}{suffix}");
-    }
-    if let Some(req) = matched.required_prefix.clone() {
-        let (first, second) = if req.start <= matched.span.start {
-            (req, matched.span.clone())
-        } else {
-            (matched.span.clone(), req)
-        };
-        if second.end <= first.start + max_len {
-            let (slice, _) = truncate_utf8(&t[first.start..], max_len);
-            return slice.trim().to_owned();
-        }
-        let sep = if matched.kind == "rust_panic" {
-            "...'"
-        } else if t[first.end..second.start].trim().is_empty() {
-            if t[first.start..first.end].ends_with(' ') {
-                ""
-            } else {
-                " "
-            }
-        } else {
-            " ... "
-        };
-        let first_len = first.end - first.start;
-        let second_len = second.end - second.start;
-        let tail_min = second_len.min(max_len.saturating_sub(sep.len() + first_len));
-        let head_max = max_len.saturating_sub(sep.len() + tail_min);
-        let head_budget = first_len
-            .max(64.min(max_len / 4))
-            .min(head_max)
-            .min(second.start - first.start);
-        let (head_raw, _) = truncate_utf8(&t[first.start..], head_budget);
-        let head = if head_raw.trim_end().len() >= first_len {
-            head_raw.trim_end()
-        } else {
-            &t[first.start..first.end]
-        };
-        let tail_budget = max_len.saturating_sub(head.len() + sep.len());
-        let (tail, _) = truncate_utf8(&t[second.start..], tail_budget);
-        return format!("{head}{sep}{tail}");
-    }
-    let (slice, _) = truncate_utf8(&t[matched.span.start..], max_len);
-    slice.trim().to_owned()
-}
-
 /// Harvest structured `(kind, snippet)` anchors from a cleaned overflow segment.
 pub(crate) fn harvest_overflow_segment(
     cleaned_seg: &str,
+    left_prev: Option<char>,
     is_segment_end: bool,
     max_len: usize,
 ) -> Vec<HarvestedAnchor> {
@@ -363,6 +313,8 @@ pub(crate) fn harvest_overflow_segment(
     if t_open.trim_end().is_empty() {
         return out;
     }
+    let init_prev_alnum =
+        t_open.len() == cleaned_seg.len() && left_prev.is_some_and(|c| c.is_ascii_alphanumeric());
     let t = if is_segment_end {
         t_open.trim_end()
     } else {
@@ -374,8 +326,13 @@ pub(crate) fn harvest_overflow_segment(
             break;
         }
         let slice = &t[offset..];
-        let Some(matched) = classify_anchor_match_bounded(slice, is_segment_end) else {
-            harvest_embedded_starts(slice, is_segment_end, max_len, &mut out);
+        let prev_alnum = if offset == 0 {
+            init_prev_alnum
+        } else {
+            ends_alnum(&t[..offset])
+        };
+        let Some(matched) = classify_anchor_match_bounded(slice, prev_alnum, is_segment_end) else {
+            harvest_embedded_starts(slice, prev_alnum, is_segment_end, max_len, &mut out);
             break;
         };
         if !is_segment_end && (matched.anchor_at_end || matched.span.end >= slice.trim().len()) {
@@ -392,8 +349,15 @@ pub(crate) fn harvest_overflow_segment(
     out
 }
 
+fn ends_alnum(s: &str) -> bool {
+    s.chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
 fn harvest_embedded_starts(
     text: &str,
+    init_prev_alnum: bool,
     is_segment_end: bool,
     max_len: usize,
     out: &mut Vec<HarvestedAnchor>,
@@ -405,7 +369,12 @@ fn harvest_embedded_starts(
         };
         let abs = offset + rel;
         let cand = &text[abs..];
-        if let Some(matched) = classify_anchor_match_bounded(cand, is_segment_end) {
+        let prev_alnum = if abs == 0 {
+            init_prev_alnum
+        } else {
+            ends_alnum(&text[..abs])
+        };
+        if let Some(matched) = classify_anchor_match_bounded(cand, prev_alnum, is_segment_end) {
             if !is_segment_end && (matched.anchor_at_end || matched.span.end >= cand.trim().len()) {
                 break;
             }

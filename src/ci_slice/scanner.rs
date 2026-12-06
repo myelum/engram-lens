@@ -6,7 +6,7 @@ use super::{
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::classify_anchor_bounded,
-    envelope::truncate_utf8,
+    envelope::{clip_anchor_text, truncate_utf8},
     green::is_green_signal,
     hints::HintExtractor,
     noise::is_noise_line,
@@ -363,11 +363,11 @@ impl Scanner {
 
     fn push_anchor(&mut self, kind: &'static str, line: usize, text: &str) {
         if self.anchors.len() < MAX_REPORTED_ANCHORS {
-            let (snippet, _) = truncate_utf8(text, MAX_ANCHOR_TEXT_BYTES);
+            let (snippet, _) = clip_anchor_text(text, MAX_ANCHOR_TEXT_BYTES);
             self.anchors.push(Anchor {
                 kind,
                 line,
-                text: snippet.to_owned(),
+                text: snippet,
             });
         }
     }

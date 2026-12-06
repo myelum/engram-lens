@@ -16,6 +16,21 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
+/// Cap an anchor text snippet to `<= max_bytes`, appending an explicit truncation
+/// marker whenever bytes are dropped so partial counts/messages never appear complete.
+pub(crate) fn clip_anchor_text(text: &str, max_bytes: usize) -> (String, bool) {
+    const SUFFIX: &str = " ... (truncated)";
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    if max_bytes <= SUFFIX.len() {
+        let (cut, _) = truncate_utf8(text, max_bytes);
+        return (cut.to_owned(), true);
+    }
+    let (cut, _) = truncate_utf8(text, max_bytes - SUFFIX.len());
+    (format!("{}{SUFFIX}", cut.trim_end()), true)
+}
+
 /// Build an anchor-first bounded window respecting BOTH `max_lines` and `max_bytes`.
 pub(crate) fn build_window(
     lines: &[RetainedLine],

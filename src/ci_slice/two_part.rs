@@ -1,8 +1,11 @@
 //! O(1)-memory streaming matcher for embedded non-GHA two-part anchors with strict byte ordering.
 
 use super::{
-    ansi::strip_gha_timestamp, detect::is_warning_start, envelope::truncate_utf8,
-    overflow::HarvestedAnchor, overflow_stream::advance_match,
+    ansi::strip_gha_timestamp,
+    detect::{AnchorMatch, is_warning_start},
+    envelope::truncate_utf8,
+    overflow::HarvestedAnchor,
+    overflow_stream::advance_match,
 };
 
 const MAX_TWO_PART_CAPTURE: usize = 48;
@@ -327,6 +330,67 @@ fn tail_after_prefix(tail_t: &str, tail_t_start: u64, prefix_end_pos: u64) -> Op
 fn normalize_prefix(raw: &str) -> &str {
     let no_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     strip_gha_timestamp(no_bom).trim_start()
+}
+
+/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified anchor line,
+/// preserving both parts of two-part/end-anchored matches.
+pub(crate) fn extract_anchor_snippet(
+    cleaned: &str,
+    matched: &AnchorMatch,
+    max_len: usize,
+) -> String {
+    let t = cleaned.trim();
+    if t.len() <= max_len {
+        return t.to_owned();
+    }
+    if matched.anchor_at_end {
+        let suffix = &t[matched.span.start..matched.span.end];
+        let sep = "...";
+        let head_budget = max_len.saturating_sub(suffix.len() + sep.len());
+        let (head, _) = truncate_utf8(t, head_budget.min(matched.span.start));
+        return format!("{head}{sep}{suffix}");
+    }
+    if let Some(req) = matched.required_prefix.clone() {
+        let (first, second) = if req.start <= matched.span.start {
+            (req, matched.span.clone())
+        } else {
+            (matched.span.clone(), req)
+        };
+        if second.end <= first.start + max_len {
+            let (slice, _) = truncate_utf8(&t[first.start..], max_len);
+            return slice.trim().to_owned();
+        }
+        let sep = if matched.kind == "rust_panic" {
+            "...'"
+        } else if t[first.end..second.start].trim().is_empty() {
+            if t[first.start..first.end].ends_with(' ') {
+                ""
+            } else {
+                " "
+            }
+        } else {
+            " ... "
+        };
+        let first_len = first.end - first.start;
+        let second_len = second.end - second.start;
+        let tail_min = second_len.min(max_len.saturating_sub(sep.len() + first_len));
+        let head_max = max_len.saturating_sub(sep.len() + tail_min);
+        let head_budget = first_len
+            .max(64.min(max_len / 4))
+            .min(head_max)
+            .min(second.start - first.start);
+        let (head_raw, _) = truncate_utf8(&t[first.start..], head_budget);
+        let head = if head_raw.trim_end().len() >= first_len {
+            head_raw.trim_end()
+        } else {
+            &t[first.start..first.end]
+        };
+        let tail_budget = max_len.saturating_sub(head.len() + sep.len());
+        let (tail, _) = truncate_utf8(&t[second.start..], tail_budget);
+        return format!("{head}{sep}{tail}");
+    }
+    let (slice, _) = truncate_utf8(&t[matched.span.start..], max_len);
+    slice.trim().to_owned()
 }
 
 fn join_bounded_parts(head: &str, sep: &str, tail: &str, max_len: usize) -> String {

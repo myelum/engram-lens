@@ -67,13 +67,16 @@ pub(crate) fn is_warning_start(line: &str) -> bool {
 /// When `is_segment_end` is `false`, end-anchored and right-boundary-sensitive matches
 /// touching the truncation cut are deferred instead of accepted prematurely.
 pub(crate) fn classify_anchor_bounded(line: &str, is_segment_end: bool) -> Option<&'static str> {
-    classify_anchor_match_bounded(line, is_segment_end).map(|m| m.kind)
+    classify_anchor_match_bounded(line, false, is_segment_end).map(|m| m.kind)
 }
 
-/// Single authoritative failure anchor classifier with explicit segment-end awareness.
+/// Single authoritative failure anchor classifier with explicit left/right boundary awareness.
+/// When `left_prev_alnum` is `true` and `line` has no leading whitespace, token matches at
+/// offset 0 are treated as continuations of an earlier alphanumeric word and rejected.
 /// All returned byte spans index into `line.trim()`.
 pub(crate) fn classify_anchor_match_bounded(
     line: &str,
+    left_prev_alnum: bool,
     is_segment_end: bool,
 ) -> Option<AnchorMatch> {
     let t_open = line.trim_start();
@@ -81,6 +84,7 @@ pub(crate) fn classify_anchor_match_bounded(
     if t.is_empty() || is_warning_start(t) {
         return None;
     }
+    let open_left_alnum = left_prev_alnum && t_open.len() == line.len();
     if let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"]) {
         return Some(m);
     }
@@ -112,7 +116,7 @@ pub(crate) fn classify_anchor_match_bounded(
     if let Some(m) = classify_gha_exit_code(t_open, is_segment_end) {
         return Some(m);
     }
-    classify_generic_failure(t, t_open, is_segment_end)
+    classify_generic_failure(t, t_open, open_left_alnum, is_segment_end)
 }
 
 fn classify_gha_exit_code(t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
@@ -261,7 +265,12 @@ fn classify_py_error(t: &str) -> Option<AnchorMatch> {
     None
 }
 
-fn classify_generic_failure(t: &str, t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
+fn classify_generic_failure(
+    t: &str,
+    t_open: &str,
+    left_prev_alnum: bool,
+    is_segment_end: bool,
+) -> Option<AnchorMatch> {
     for marker in [
         "undefined reference to ",
         "ld: error:",
@@ -277,7 +286,7 @@ fn classify_generic_failure(t: &str, t_open: &str, is_segment_end: bool) -> Opti
     if let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
         return Some(m);
     }
-    if let Some(span) = find_signal_token_span(t_open, is_segment_end) {
+    if let Some(span) = find_signal_token_span(t_open, left_prev_alnum, is_segment_end) {
         return Some(AnchorMatch::single("generic_error", span));
     }
     if let Some(span) = find_nonzero_exit_status_span(t_open, is_segment_end) {
@@ -295,9 +304,14 @@ fn classify_generic_failure(t: &str, t_open: &str, is_segment_end: bool) -> Opti
     None
 }
 
-fn find_signal_token_span(t_open: &str, is_segment_end: bool) -> Option<Range<usize>> {
+fn find_signal_token_span(
+    t_open: &str,
+    left_prev_alnum: bool,
+    is_segment_end: bool,
+) -> Option<Range<usize>> {
     for (start, end, tok) in ascii_alnum_spans(t_open) {
-        if (is_segment_end || end < t_open.len())
+        if (start > 0 || !left_prev_alnum)
+            && (is_segment_end || end < t_open.len())
             && matches!(tok, "SIGSEGV" | "SIGABRT" | "SIGBUS" | "SIGKILL" | "SIGILL")
         {
             return Some(start..end);
@@ -417,7 +431,7 @@ pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
-    classify_anchor_match_bounded(line, true)
+    classify_anchor_match_bounded(line, false, true)
 }
 
 #[cfg(test)]
@@ -532,6 +546,23 @@ mod tests {
                 Some(confirmed.1),
                 "must accept confirmed boundary match for {:?}",
                 confirmed.0
+            );
+        }
+        for sig in ["SIGSEGV ", "SIGABRT ", "SIGBUS ", "SIGKILL ", "SIGILL "] {
+            assert_eq!(
+                classify_anchor_match_bounded(sig, true, true),
+                None,
+                "alnum left context must reject {sig:?}"
+            );
+            assert_eq!(
+                classify_anchor_match_bounded(&format!(" {sig}"), true, true).map(|m| m.kind),
+                Some("generic_error"),
+                "leading space breaks left alnum context for {sig:?}"
+            );
+            assert_eq!(
+                classify_anchor_match_bounded(&format!("foo {sig}"), true, true).map(|m| m.kind),
+                Some("generic_error"),
+                "later token unaffected by left context for {sig:?}"
             );
         }
     }

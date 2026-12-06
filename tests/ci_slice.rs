@@ -2287,3 +2287,153 @@ fn ci_slice_r12_16k_boundary_and_large_count_markers() {
         "cf_text={cf_text:?}"
     );
 }
+
+#[test]
+fn ci_slice_r13_left_edge_overlap_and_final_anchor_truncation() {
+    // R13 P1 negatives: left edge of initial 128B overlap (offset 16256) and later 2 KiB drained
+    // tail (offset 16384 + 2048 = 18432) MUST preserve preceding alphanumeric/zero context.
+    let mut r13_sigsegv_128 = vec![b'a'; 16_256];
+    r13_sigsegv_128.extend_from_slice(b"SIGSEGV ");
+    r13_sigsegv_128.extend_from_slice(&[b'x'; 128]);
+    r13_sigsegv_128.push(b'\n');
+
+    let mut r13_sigabrt_128 = vec![b'a'; 16_256];
+    r13_sigabrt_128.extend_from_slice(b"SIGABRT ");
+    r13_sigabrt_128.extend_from_slice(&[b'x'; 128]);
+    r13_sigabrt_128.push(b'\n');
+
+    let mut r13_a_error_128 = b"Found 1 ".to_vec();
+    r13_a_error_128.extend_from_slice(&vec![b' '; 16_256 - 9]);
+    r13_a_error_128.extend_from_slice(b"aerror ");
+    r13_a_error_128.extend_from_slice(&[b'x'; 128]);
+    r13_a_error_128.push(b'\n');
+
+    let mut r13_a_panic_128 = b"thread 'w' ".to_vec();
+    r13_a_panic_128.extend_from_slice(&vec![b'a'; 16_256 - 11]);
+    r13_a_panic_128.extend_from_slice(b"panicked at src/lib.rs:1:1 ");
+    r13_a_panic_128.extend_from_slice(&[b'x'; 128]);
+    r13_a_panic_128.push(b'\n');
+
+    let mut r13_0_failed_128 = b"Summary [".to_vec();
+    r13_0_failed_128.extend_from_slice(&vec![b' '; 16_256 - 11]);
+    r13_0_failed_128.extend_from_slice(b"0 failed ");
+    r13_0_failed_128.extend_from_slice(&[b'x'; 128]);
+    r13_0_failed_128.push(b'\n');
+
+    let mut r13_0word_failed_128 = b"Summary [1 ".to_vec();
+    r13_0word_failed_128.extend_from_slice(&vec![b' '; 16_256 - 12]);
+    r13_0word_failed_128.extend_from_slice(b"0failed ");
+    r13_0word_failed_128.extend_from_slice(&[b'x'; 128]);
+    r13_0word_failed_128.push(b'\n');
+
+    let drain_edge = 16_384 + 2_048;
+    let mut r13_sigsegv_drain = vec![b'a'; drain_edge];
+    r13_sigsegv_drain.extend_from_slice(b"SIGSEGV ");
+    r13_sigsegv_drain.extend_from_slice(&vec![b'x'; 2_100]);
+    r13_sigsegv_drain.push(b'\n');
+
+    let mut r13_a_error_drain = b"Found 1 ".to_vec();
+    r13_a_error_drain.extend_from_slice(&vec![b' '; drain_edge - 9]);
+    r13_a_error_drain.extend_from_slice(b"aerror ");
+    r13_a_error_drain.extend_from_slice(&vec![b'x'; 2_100]);
+    r13_a_error_drain.push(b'\n');
+
+    let mut r13_a_panic_drain = b"thread 'w' ".to_vec();
+    r13_a_panic_drain.extend_from_slice(&vec![b'a'; drain_edge - 11]);
+    r13_a_panic_drain.extend_from_slice(b"panicked at src/lib.rs:1:1 ");
+    r13_a_panic_drain.extend_from_slice(&vec![b'x'; 2_100]);
+    r13_a_panic_drain.push(b'\n');
+
+    let mut r13_0_failed_drain = b"Summary [".to_vec();
+    r13_0_failed_drain.extend_from_slice(&vec![b' '; drain_edge - 11]);
+    r13_0_failed_drain.extend_from_slice(b"0 failed ");
+    r13_0_failed_drain.extend_from_slice(&vec![b'x'; 2_100]);
+    r13_0_failed_drain.push(b'\n');
+
+    for (label, payload) in [
+        ("sigsegv_128", r13_sigsegv_128),
+        ("sigabrt_128", r13_sigabrt_128),
+        ("a_error_128", r13_a_error_128),
+        ("a_panic_128", r13_a_panic_128),
+        ("0_failed_128", r13_0_failed_128),
+        ("0word_failed_128", r13_0word_failed_128),
+        ("sigsegv_drain", r13_sigsegv_drain),
+        ("a_error_drain", r13_a_error_drain),
+        ("a_panic_drain", r13_a_panic_drain),
+        ("0_failed_drain", r13_0_failed_drain),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{label}: {s}");
+        assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{label}: {s}");
+    }
+
+    // R13 P1 positives: space-separated or CR-reset SIGSEGV at overlap/drain edges STILL matches.
+    let mut ok_sigsegv_128 = vec![b'a'; 16_255];
+    ok_sigsegv_128.extend_from_slice(b" SIGSEGV ");
+    ok_sigsegv_128.extend_from_slice(&[b'x'; 128]);
+    ok_sigsegv_128.push(b'\n');
+
+    let mut ok_sigsegv_drain = vec![b'a'; drain_edge - 1];
+    ok_sigsegv_drain.extend_from_slice(b" SIGSEGV ");
+    ok_sigsegv_drain.extend_from_slice(&vec![b'x'; 2_100]);
+    ok_sigsegv_drain.push(b'\n');
+
+    let mut ok_sigsegv_cr = vec![b'a'; 16_384];
+    ok_sigsegv_cr.extend_from_slice(b"\rSIGSEGV \n");
+
+    for (label, payload) in [
+        ("ok_sigsegv_128", ok_sigsegv_128),
+        ("ok_sigsegv_drain", ok_sigsegv_drain),
+        ("ok_sigsegv_cr", ok_sigsegv_cr),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            "generic_error",
+            "{label}: {s}"
+        );
+    }
+
+    // R13 P2: final 200-byte anchor truncation MUST emit explicit ` ... (truncated)` marker.
+    let mut short_300 = b"Summary [".to_vec();
+    short_300.extend_from_slice(&vec![b'1'; 300]);
+    short_300.extend_from_slice(b" failed\n");
+
+    let mut ov_300 = vec![b'x'; 16_384];
+    ov_300.extend_from_slice(b"\r");
+    ov_300.extend_from_slice(&short_300);
+
+    let mut ov_600 = vec![b'x'; 16_384];
+    ov_600.extend_from_slice(b"\rSummary [");
+    ov_600.extend_from_slice(&vec![b'1'; 600]);
+    ov_600.extend_from_slice(b" failed\n");
+
+    for (label, payload) in [
+        ("short_300", short_300),
+        ("ov_300", ov_300),
+        ("ov_600", ov_600),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            "test_failure",
+            "{label}: {s}"
+        );
+        let text = jq_eval(&s, ".anchors[0].text");
+        assert!(
+            text.len() <= 200 && text.ends_with(" ... (truncated)"),
+            "{label}: text={text:?} (len={})",
+            text.len()
+        );
+    }
+
+    // Unclipped <=200B anchor remains unmarked.
+    let out_short = run_stdin(&["ci-slice", "--format", "ir"], b"Summary [12345 failed\n");
+    let ss = String::from_utf8(out_short.stdout).unwrap();
+    assert_eq!(jq_eval(&ss, ".anchors[0].text"), "Summary [12345 failed");
+}

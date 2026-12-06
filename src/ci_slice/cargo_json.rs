@@ -3,7 +3,7 @@
 use super::{
     FailureHints,
     ansi::clean_single_segment,
-    envelope::truncate_utf8,
+    envelope::clip_anchor_text,
     hints::cap_field,
     json_parse::{JsonValue, ParsedJson, parse_json},
 };
@@ -466,6 +466,5 @@ fn extract_compiler_message(
 }
 
 fn cap_anchor(text: String) -> (String, bool) {
-    let (s, clipped) = truncate_utf8(&text, MAX_ANCHOR_TEXT_BYTES);
-    (s.to_owned(), clipped)
+    clip_anchor_text(&text, MAX_ANCHOR_TEXT_BYTES)
 }

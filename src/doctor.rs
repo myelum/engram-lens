@@ -392,7 +392,7 @@ fn json_str_array(items: &[&str]) -> String {
     out
 }
 
-fn json_str(value: &str) -> String {
+pub(crate) fn json_str(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {

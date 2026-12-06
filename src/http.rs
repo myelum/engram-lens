@@ -1,6 +1,9 @@
 //! Opt-in HTTP inspection with pinned public destinations or explicit literal loopback.
 
-use crate::capture::{self, End, Limits};
+use crate::{
+    capture::{self, End, Limits},
+    egress,
+};
 use clap::Args;
 use std::{
     collections::BTreeSet,
@@ -57,9 +60,39 @@ impl From<io::Error> for PrepareError {
     }
 }
 
+struct PrepareHooks<E, L, V> {
+    egress: E,
+    lookup: L,
+    verify_curl: V,
+}
+
 impl Request {
-    /// Validate before launching curl; DNS, version gate, and transport share one deadline.
+    /// Validate before launching curl; zero-egress, DNS, version gate, and transport share one deadline.
     pub(crate) fn prepare(args: &HttpProbe, deadline: Instant) -> Result<Self, PrepareError> {
+        Self::prepare_with(
+            args,
+            deadline,
+            PrepareHooks {
+                egress: egress::check_egress_allowed,
+                lookup: lookup_native,
+                verify_curl: verify_curl_version,
+            },
+        )
+    }
+
+    fn prepare_with<E, L, V>(
+        args: &HttpProbe,
+        deadline: Instant,
+        hooks: PrepareHooks<E, L, V>,
+    ) -> Result<Self, PrepareError>
+    where
+        E: FnOnce() -> Result<(), String>,
+        L: FnOnce(&str, u16, Instant) -> io::Result<Vec<IpAddr>>,
+        V: FnOnce(&str, Instant) -> Result<(), PrepareError>,
+    {
+        if let Err(reason) = (hooks.egress)() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason).into());
+        }
         let url = parse_url(&args.url, args.loopback)?;
         let host = url.host().ok_or_else(|| invalid("URL must have a host"))?;
         let pinned = match host {
@@ -74,9 +107,14 @@ impl Request {
             Host::Domain(_) if args.loopback => {
                 return Err(invalid("--loopback requires a literal loopback IP").into());
             }
-            Host::Domain(name) => Some(resolve(name, url.port().unwrap_or(443), deadline)?),
+            Host::Domain(name) => Some(resolve_with(
+                name,
+                url.port().unwrap_or(443),
+                deadline,
+                hooks.lookup,
+            )?),
         };
-        verify_curl_version("curl", deadline)?;
+        (hooks.verify_curl)("curl", deadline)?;
         Ok(Self {
             url,
             pinned,
@@ -289,10 +327,6 @@ fn parse_digits(part: &str) -> Option<u32> {
 }
 
 // Resolve once via native OS DNS, reject mixed public/private answers, and pin in curl.
-fn resolve(host: &str, port: u16, deadline: Instant) -> Result<String, PrepareError> {
-    resolve_with(host, port, deadline, lookup_native)
-}
-
 fn lookup_native(host: &str, port: u16, deadline: Instant) -> io::Result<Vec<IpAddr>> {
     let timeout = remaining(deadline)?;
     let host_owned = host.to_owned();
@@ -557,8 +591,8 @@ mod tests {
         ));
 
         let expired = Instant::now() - Duration::from_secs(1);
-        let timed_out =
-            resolve("localhost", 443, expired).expect_err("expired deadline must timeout");
+        let timed_out = resolve_with("localhost", 443, expired, lookup_native)
+            .expect_err("expired deadline must timeout");
         assert!(matches!(
             timed_out,
             PrepareError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut
@@ -744,6 +778,61 @@ mod tests {
                 "should reject {:?}",
                 String::from_utf8_lossy(invalid)
             );
+        }
+    }
+
+    #[test]
+    fn prepare_with_blocks_before_dns_and_curl_when_egress_is_denied() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (url, loopback, reason) in [
+            (
+                "https://example.com/",
+                false,
+                "offline mode enabled via DECIDE_OFFLINE=1",
+            ),
+            (
+                "http://127.0.0.1:8080/health",
+                true,
+                "offline mode: zero-egress sentinel found at /repo/.engram/no-egress",
+            ),
+            (
+                "https://example.com/",
+                false,
+                "offline mode (fail-closed): cannot verify zero-egress boundary",
+            ),
+        ] {
+            let mut dns_called = false;
+            let mut curl_called = false;
+            let Err(err) = Request::prepare_with(
+                &HttpProbe {
+                    url: url.to_owned(),
+                    head: true,
+                    loopback,
+                },
+                deadline,
+                PrepareHooks {
+                    egress: || Err(reason.to_owned()),
+                    lookup: |_: &str, _: u16, _: Instant| {
+                        dns_called = true;
+                        Ok(vec!["93.184.216.34".parse().unwrap()])
+                    },
+                    verify_curl: |_: &str, _: Instant| {
+                        curl_called = true;
+                        Ok(())
+                    },
+                },
+            ) else {
+                panic!("offline guard must block before DNS and curl");
+            };
+            assert!(!dns_called, "DNS must never run when egress is blocked");
+            assert!(!curl_called, "curl must never run when egress is blocked");
+            match err {
+                PrepareError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::PermissionDenied);
+                    assert_eq!(io_err.to_string(), reason);
+                }
+                other => panic!("unexpected error variant: {other:?}"),
+            }
         }
     }
 }

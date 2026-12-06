@@ -2,8 +2,10 @@
 
 mod capture;
 mod check;
+mod ci_slice;
 mod cli;
 mod doctor;
+mod egress;
 mod http;
 mod pdf;
 mod read;
@@ -66,9 +68,26 @@ impl Diagnostics {
 }
 
 fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
+    let slicing = matches!(cli.action, Action::CiSlice(_));
+    let max_bytes = cli.max_bytes.map_or(
+        if slicing {
+            ci_slice::DEFAULT_SLICE_BYTES
+        } else {
+            12_000
+        },
+        |v| v as usize,
+    );
+    let max_lines = cli.max_lines.map_or(
+        if slicing {
+            ci_slice::DEFAULT_SLICE_LINES
+        } else {
+            100
+        },
+        |v| v as usize,
+    );
     let limits = Limits {
-        bytes: usize::try_from(cli.max_bytes).map_err(io::Error::other)?,
-        lines: usize::try_from(cli.max_lines).map_err(io::Error::other)?,
+        bytes: max_bytes,
+        lines: max_lines,
     };
     let checking = matches!(cli.action, Action::RunCheck { .. });
     let timeout_ms = cli
@@ -85,6 +104,17 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
     if let Action::Read(args) = &cli.action {
         let output = read::run(args, limits, deadline)?;
         emit_stdout(&output, diag)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Action::CiSlice(args) = &cli.action {
+        if args.reads_stdin() && io::stdin().is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interactive terminal stdin is not supported; pipe input or pass a file path",
+            ));
+        }
+        let output = ci_slice::run(args, limits, deadline)?;
+        ci_slice::write_stdout_with_deadline(output.into_bytes(), deadline)?;
         return Ok(ExitCode::SUCCESS);
     }
     let inherits_stdin = cli.action.inherits_stdin();

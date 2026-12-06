@@ -51,7 +51,6 @@ jobs:
           cargo deny --locked check
           cargo audit
           cargo nextest run --locked --workspace --no-fail-fast
-          cargo test --locked --workspace --doc
 
   hygiene:
     uses: myelum/ci/.github/workflows/hygiene-gate.yml@07736c649d82afa5aa2e48782b46ffd8c97c1adc

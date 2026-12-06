@@ -113,7 +113,7 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
             ));
         }
         let output = ci_slice::run(args, limits, deadline)?;
-        write_all_stdout(output.as_bytes())?;
+        ci_slice::write_stdout_with_deadline(output.into_bytes(), deadline)?;
         return Ok(ExitCode::SUCCESS);
     }
     let inherits_stdin = cli.action.inherits_stdin();

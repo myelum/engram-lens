@@ -5,19 +5,22 @@
 //! clean logs or complete single-error Cargo JSON diagnostics, and emits a bounded `ir.v1`
 //! envelope or plain text window.
 
+mod ansi;
 mod cargo_json;
 mod detect;
 mod envelope;
 mod hints;
 mod json_parse;
 mod scanner;
+mod sha256;
 
 use crate::{capture::Limits, read::open_regular};
+use cargo_json::CargoFinal;
 use clap::{Args, ValueEnum};
-use envelope::{render_bounded_json, render_text};
-use scanner::Scanner;
+use envelope::{build_window, render_bounded_json, render_text};
+use scanner::{ScanOutput, Scanner};
 use std::{
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -116,9 +119,19 @@ pub(crate) struct SliceStats {
     pub dropped_lines: usize,
     pub ansi_stripped: bool,
     pub truncated: bool,
+    pub truncation_reasons: Vec<&'static str>,
     pub approx_raw_tokens: usize,
     pub approx_emitted_tokens: usize,
     pub input_sha256: String,
+}
+
+impl SliceStats {
+    pub(crate) fn add_reason(&mut self, reason: &'static str) {
+        self.truncated = true;
+        if !self.truncation_reasons.contains(&reason) {
+            self.truncation_reasons.push(reason);
+        }
+    }
 }
 
 pub(crate) struct SliceResult {
@@ -143,17 +156,200 @@ pub(crate) fn run(args: &CiSliceArgs, limits: Limits, deadline: Instant) -> io::
         _ => scan_stdin(&mut scanner, deadline)?,
     }
     check_deadline(deadline)?;
-    let (mut result, window_lines) = scanner.finish(max_lines, max_bytes)?;
+    let (mut result, window_lines) = assemble_result(scanner.into_output(), max_lines, max_bytes);
     check_deadline(deadline)?;
-    Ok(match args.format {
-        SliceFormat::Ir => {
-            render_bounded_json(&mut result, &window_lines, max_lines, max_bytes, false)
-        }
-        SliceFormat::Json => {
-            render_bounded_json(&mut result, &window_lines, max_lines, max_bytes, true)
-        }
+    let rendered = match args.format {
+        SliceFormat::Ir => render_bounded_json(
+            &mut result,
+            &window_lines,
+            max_lines,
+            max_bytes,
+            false,
+            deadline,
+        )?,
+        SliceFormat::Json => render_bounded_json(
+            &mut result,
+            &window_lines,
+            max_lines,
+            max_bytes,
+            true,
+            deadline,
+        )?,
         SliceFormat::Text => render_text(&result, max_lines, max_bytes),
-    })
+    };
+    check_deadline(deadline)?;
+    Ok(rendered)
+}
+
+/// Write `data` to stdout without blocking past `deadline` (exits 124 if stdout stalls).
+pub(crate) fn write_stdout_with_deadline(data: Vec<u8>, deadline: Instant) -> io::Result<()> {
+    check_deadline(deadline)?;
+    let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    thread::spawn(move || {
+        let mut stdout = io::stdout().lock();
+        let res = match stdout.write_all(&data).and_then(|()| stdout.flush()) {
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+            _ => Ok(()),
+        };
+        let _ = tx.send(res);
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "ci-slice timed out writing stdout",
+        ));
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "ci-slice timed out writing stdout",
+        )),
+    }
+}
+
+fn assemble_result(
+    scan: ScanOutput,
+    max_lines: usize,
+    max_bytes: usize,
+) -> (SliceResult, Vec<RetainedLine>) {
+    let input_truncated = scan.stream_capped || scan.line_capped;
+    let (stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
+        match scan.cargo_final {
+            CargoFinal::ResolvedClean => no_failure(true, Outcome::Clean, Vec::new(), false),
+            CargoFinal::ResolvedError {
+                failure,
+                rendered_lines,
+                anchor_line,
+                anchor_text,
+            } => {
+                let lines = rendered_lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| RetainedLine {
+                        line_no: anchor_line,
+                        text,
+                        is_anchor: i == 0,
+                    })
+                    .collect();
+                let anchor = Anchor {
+                    kind: "cargo_json_error",
+                    line: anchor_line,
+                    text: anchor_text,
+                };
+                (true, Outcome::Failure, failure, vec![anchor], lines, false)
+            }
+            CargoFinal::Unresolved {
+                has_failure,
+                fallback_failure,
+            } => {
+                let (mut lines, overflowed) = scan.retained;
+                if lines.is_empty() {
+                    lines = scan.unknown_tail;
+                }
+                let outcome = if has_failure || !scan.anchors.is_empty() {
+                    Outcome::Failure
+                } else {
+                    Outcome::Unknown
+                };
+                let hints = merge_hints(fallback_failure, scan.plain_hints);
+                (false, outcome, hints, scan.anchors, lines, overflowed)
+            }
+            CargoFinal::NotCargo => {
+                let clean_ok = !input_truncated && !scan.malformed_escape;
+                if scan.non_ws_lines == 0 && clean_ok {
+                    no_failure(true, Outcome::Empty, Vec::new(), false)
+                } else if !scan.anchors.is_empty() {
+                    (
+                        false,
+                        Outcome::Failure,
+                        scan.plain_hints,
+                        scan.anchors,
+                        scan.retained.0,
+                        scan.retained.1,
+                    )
+                } else if scan.completed_clean && scan.unexplained_lines == 0 && clean_ok {
+                    no_failure(true, Outcome::Clean, scan.green_tail, false)
+                } else {
+                    let clipped = scan.non_ws_lines > scan.unknown_tail.len();
+                    no_failure(false, Outcome::Unknown, scan.unknown_tail, clipped)
+                }
+            }
+        };
+
+    let (window, win_trunc) = build_window(&window_lines, max_lines, max_bytes);
+    let kept_lines = if window.is_empty() {
+        0
+    } else {
+        window.lines().count()
+    };
+    let kept_bytes = window.len();
+    let mut stats = SliceStats {
+        input_lines: scan.input_lines,
+        input_bytes: scan.input_bytes,
+        kept_lines,
+        kept_bytes,
+        dropped_lines: scan.input_lines.saturating_sub(kept_lines),
+        ansi_stripped: scan.ansi_stripped,
+        truncated: false,
+        truncation_reasons: Vec::new(),
+        approx_raw_tokens: scan.input_bytes.div_ceil(4),
+        approx_emitted_tokens: kept_bytes.div_ceil(4),
+        input_sha256: scan.input_sha256,
+    };
+    if scan.stream_capped {
+        stats.add_reason("stream");
+    }
+    if scan.line_capped {
+        stats.add_reason("line");
+    }
+    if extra_trunc || win_trunc {
+        stats.add_reason("window");
+    }
+    let result = SliceResult {
+        stage0_resolved,
+        outcome,
+        failure,
+        stats,
+        anchors,
+        window,
+    };
+    (result, window_lines)
+}
+
+fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {
+    FailureHints {
+        error_code: primary.error_code.or(fallback.error_code),
+        primary_file: primary.primary_file.or(fallback.primary_file),
+        line_number: primary.line_number.or(fallback.line_number),
+        failing_test: primary.failing_test.or(fallback.failing_test),
+    }
+}
+
+type OutcomeTuple = (
+    bool,
+    Outcome,
+    FailureHints,
+    Vec<Anchor>,
+    Vec<RetainedLine>,
+    bool,
+);
+
+fn no_failure(
+    resolved: bool,
+    outcome: Outcome,
+    lines: Vec<RetainedLine>,
+    extra_trunc: bool,
+) -> OutcomeTuple {
+    (
+        resolved,
+        outcome,
+        FailureHints::default(),
+        Vec::new(),
+        lines,
+        extra_trunc,
+    )
 }
 
 pub(crate) fn check_deadline(deadline: Instant) -> io::Result<()> {
@@ -236,7 +432,7 @@ fn scan_stdin(scanner: &mut Scanner, deadline: Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use detect::clean_line;
+    use ansi::clean_line;
     use std::{fmt::Write as _, time::Duration};
 
     fn slice_mem(input: &[u8], max_lines: usize, max_bytes: usize) -> SliceResult {
@@ -252,8 +448,9 @@ mod tests {
         let mut scanner = Scanner::new(stream_cap);
         let deadline = Instant::now() + Duration::from_secs(10);
         let _ = scanner.feed_chunk(input, deadline).unwrap();
-        let (mut res, lines) = scanner.finish(max_lines, max_bytes).unwrap();
-        let _ = render_bounded_json(&mut res, &lines, max_lines, max_bytes, false);
+        let (mut res, lines) = assemble_result(scanner.into_output(), max_lines, max_bytes);
+        let _ =
+            render_bounded_json(&mut res, &lines, max_lines, max_bytes, false, deadline).unwrap();
         res
     }
 
@@ -336,8 +533,7 @@ mod tests {
 
     #[test]
     fn windows_drive_paths_and_clippy_deny_codes_are_extracted() {
-        let win_log =
-            "thread 'win_test' panicked at C:\\work\\navo\\src\\fs.rs:88:\nERROR_ACCESS_DENIED\n";
+        let win_log = "FAIL [ 0.01s] navo::fs win_test\nthread 'background_worker' panicked at C:\\work\\navo\\src\\fs.rs:88:\nERROR_ACCESS_DENIED\n";
         let res = slice_mem(win_log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
         assert_eq!(res.outcome, Outcome::Failure);
         assert_eq!(
@@ -350,6 +546,14 @@ mod tests {
         );
         assert_eq!(res.failure.line_number, Some(88));
         assert_eq!(res.failure.failing_test.as_deref(), Some("win_test"));
+
+        let worker_only = "thread 'background_worker' panicked at src/worker.rs:12:5:\nboom\n";
+        let wres = slice_mem(
+            worker_only.as_bytes(),
+            DEFAULT_SLICE_LINES,
+            DEFAULT_SLICE_BYTES,
+        );
+        assert_eq!(wres.failure.failing_test, None);
 
         let clippy_log = "error: used `unwrap()` on a `Result` value\n  --> src/app.rs:19:5\n   = note: `-D clippy::unwrap-used` implied by `-D warnings`\n";
         let cres = slice_mem(

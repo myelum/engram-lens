@@ -1,10 +1,10 @@
-//! Streaming `cargo --message-format=json` tracker with strict completion and error rules.
+//! Streaming `cargo --message-format=json` tracker with strict raw validation & ordered state.
 
 use super::{
     FailureHints,
-    detect::clean_line,
+    ansi::clean_line,
     envelope::truncate_utf8,
-    hints::{cap_field, extract_annotated_test_from_snippet},
+    hints::cap_field,
     json_parse::{JsonValue, parse_json},
 };
 use std::collections::HashMap;
@@ -37,10 +37,17 @@ pub(crate) enum CargoFinal {
     },
 }
 
+struct PrimaryError {
+    failure: FailureHints,
+    line_no: usize,
+    anchor_text: String,
+    has_usable_content: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct CargoJsonTracker {
     saw_cargo_json: bool,
-    saw_build_finished_ok: bool,
+    terminal_build_ok: bool,
     saw_build_finished_failed: bool,
     saw_failure_note: bool,
     saw_ice: bool,
@@ -48,37 +55,49 @@ pub(crate) struct CargoJsonTracker {
     saw_plain_text: bool,
     error_count: usize,
     specific_error_count: usize,
-    primary_error: Option<(FailureHints, usize, String)>,
+    primary_error: Option<PrimaryError>,
     rendered_lines: Vec<String>,
 }
 
 impl CargoJsonTracker {
-    pub(crate) fn feed_line(&mut self, line_no: usize, line: &str) -> CargoLineResult {
-        let trimmed = line.trim();
+    /// Validate RAW line bytes (strict UTF-8 + RFC-8259 control-byte rejection) BEFORE
+    /// any display normalization so malformed raw JSON can never normalize into valid JSON.
+    pub(crate) fn feed_raw_line(&mut self, line_no: usize, raw: &[u8]) -> CargoLineResult {
+        let trimmed = trim_ascii_ws(raw);
         if trimmed.is_empty() {
             return CargoLineResult::PlainText;
         }
-        if !trimmed.starts_with('{') {
+        if trimmed[0] != b'{' {
             self.saw_plain_text = true;
+            self.terminal_build_ok = false;
             return CargoLineResult::PlainText;
         }
-        let Some(JsonValue::Object(obj)) = parse_json(trimmed) else {
+        let Ok(strict_str) = std::str::from_utf8(trimmed) else {
             self.saw_unknown_or_malformed = true;
+            self.terminal_build_ok = false;
+            return CargoLineResult::UnknownOrMalformedJson;
+        };
+        let Some(JsonValue::Object(obj)) = parse_json(strict_str) else {
+            self.saw_unknown_or_malformed = true;
+            self.terminal_build_ok = false;
             return CargoLineResult::UnknownOrMalformedJson;
         };
         let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
             self.saw_unknown_or_malformed = true;
+            self.terminal_build_ok = false;
             return CargoLineResult::UnknownOrMalformedJson;
         };
         match reason {
             "compiler-artifact" | "build-script-executed" => {
                 self.saw_cargo_json = true;
+                self.terminal_build_ok = false;
                 CargoLineResult::BenignJson
             }
             "build-finished" => self.handle_build_finished(&obj),
             "compiler-message" => self.handle_compiler_message(line_no, &obj),
             _ => {
                 self.saw_unknown_or_malformed = true;
+                self.terminal_build_ok = false;
                 CargoLineResult::UnknownOrMalformedJson
             }
         }
@@ -89,13 +108,13 @@ impl CargoJsonTracker {
         match obj.get("success").and_then(JsonValue::as_bool) {
             Some(true) => {
                 if !self.saw_build_finished_failed {
-                    self.saw_build_finished_ok = true;
+                    self.terminal_build_ok = true;
                 }
                 CargoLineResult::BenignJson
             }
             Some(false) => {
                 self.saw_build_finished_failed = true;
-                self.saw_build_finished_ok = false;
+                self.terminal_build_ok = false;
                 CargoLineResult::FailureJson {
                     rendered_lines: vec!["cargo build-finished: success=false".to_owned()],
                     anchor_text: "cargo build-finished: success=false".to_owned(),
@@ -103,6 +122,7 @@ impl CargoJsonTracker {
             }
             None => {
                 self.saw_unknown_or_malformed = true;
+                self.terminal_build_ok = false;
                 CargoLineResult::UnknownOrMalformedJson
             }
         }
@@ -114,6 +134,7 @@ impl CargoJsonTracker {
         obj: &HashMap<String, JsonValue>,
     ) -> CargoLineResult {
         self.saw_cargo_json = true;
+        self.terminal_build_ok = false;
         let Some(msg) = obj.get("message").and_then(JsonValue::as_object) else {
             self.saw_unknown_or_malformed = true;
             return CargoLineResult::UnknownOrMalformedJson;
@@ -148,7 +169,16 @@ impl CargoJsonTracker {
                 if !is_summary_only {
                     self.specific_error_count += 1;
                     if self.primary_error.is_none() {
-                        self.primary_error = Some((hints, line_no, summary_text.clone()));
+                        let has_usable = (hints.error_code.is_some()
+                            || hints.primary_file.is_some())
+                            && !lines.is_empty()
+                            && (!raw_msg.trim().is_empty() || hints.primary_file.is_some());
+                        self.primary_error = Some(PrimaryError {
+                            failure: hints,
+                            line_no,
+                            anchor_text: summary_text.clone(),
+                            has_usable_content: has_usable,
+                        });
                     }
                 }
                 CargoLineResult::FailureJson {
@@ -176,7 +206,7 @@ impl CargoJsonTracker {
         if !self.saw_cargo_json {
             return CargoFinal::NotCargo;
         }
-        let clean_eligible = self.saw_build_finished_ok
+        let clean_eligible = self.terminal_build_ok
             && !self.saw_build_finished_failed
             && self.error_count == 0
             && !self.saw_failure_note
@@ -187,11 +217,10 @@ impl CargoJsonTracker {
         if clean_eligible {
             return CargoFinal::ResolvedClean;
         }
-        if let Some((failure, anchor_line, anchor_text)) = self.primary_error {
-            let has_concrete = failure.error_code.is_some() || failure.primary_file.is_some();
+        if let Some(primary) = self.primary_error {
             let short_circuit = self.saw_build_finished_failed
                 && self.specific_error_count == 1
-                && has_concrete
+                && primary.has_usable_content
                 && !self.saw_ice
                 && !self.saw_failure_note
                 && !self.saw_unknown_or_malformed
@@ -200,15 +229,15 @@ impl CargoJsonTracker {
                 && !malformed_escape;
             if short_circuit {
                 return CargoFinal::ResolvedError {
-                    failure,
+                    failure: primary.failure,
                     rendered_lines: self.rendered_lines,
-                    anchor_line,
-                    anchor_text,
+                    anchor_line: primary.line_no,
+                    anchor_text: primary.anchor_text,
                 };
             }
             return CargoFinal::Unresolved {
                 has_failure: true,
-                fallback_failure: failure,
+                fallback_failure: primary.failure,
             };
         }
         let has_failure =
@@ -220,17 +249,44 @@ impl CargoJsonTracker {
     }
 }
 
+fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
+    if let Some(stripped) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        raw = stripped;
+    }
+    while let Some(&b) = raw.first() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            raw = &raw[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = raw.last() {
+        if matches!(b, b' ' | b'\t' | b'\r') {
+            raw = &raw[..raw.len() - 1];
+        } else {
+            break;
+        }
+    }
+    raw
+}
+
 fn collect_rendered(msg: &HashMap<String, JsonValue>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(rendered) = msg.get("rendered").and_then(JsonValue::as_str) {
         for rline in rendered.lines().take(MAX_RENDERED_LINES) {
-            out.push(clean_line(rline).text);
+            let cleaned = clean_line(rline).text;
+            if !cleaned.trim().is_empty() {
+                out.push(cleaned);
+            }
         }
     }
     if out.is_empty()
         && let Some(raw) = msg.get("message").and_then(JsonValue::as_str)
     {
-        out.push(clean_line(raw).text);
+        let cleaned = clean_line(raw).text;
+        if !cleaned.trim().is_empty() {
+            out.push(cleaned);
+        }
     }
     out
 }
@@ -264,11 +320,6 @@ fn extract_compiler_message(
     let line_number = primary_span
         .and_then(|s| s.get("line_start"))
         .and_then(JsonValue::as_u64);
-    let rendered_str = msg
-        .get("rendered")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    let failing_test = extract_annotated_test_from_snippet(rendered_str);
     let raw_msg = msg
         .get("message")
         .and_then(JsonValue::as_str)
@@ -289,7 +340,7 @@ fn extract_compiler_message(
             error_code,
             primary_file,
             line_number,
-            failing_test,
+            failing_test: None,
         },
         lines,
         raw_msg,

@@ -8,7 +8,6 @@ pub(crate) const MAX_HINT_FIELD_BYTES: usize = 256;
 #[derive(Default)]
 pub(crate) struct HintExtractor {
     hints: FailureHints,
-    saw_test_attr_prev: bool,
 }
 
 impl HintExtractor {
@@ -23,19 +22,7 @@ impl HintExtractor {
             self.hints.line_number = Some(num);
         }
         if self.hints.failing_test.is_none() {
-            if let Some(name) = parse_failing_test(line) {
-                self.hints.failing_test = Some(cap_field(name));
-            } else if self.saw_test_attr_prev
-                && let Some(name) = parse_snippet_fn_name(line)
-            {
-                self.hints.failing_test = Some(cap_field(name));
-            }
-        }
-        let code_part = snippet_code_part(line);
-        if is_test_attribute(code_part) {
-            self.saw_test_attr_prev = true;
-        } else if !code_part.is_empty() && !code_part.starts_with("#[") {
-            self.saw_test_attr_prev = false;
+            self.hints.failing_test = parse_failing_test(line).map(cap_field);
         }
     }
 
@@ -44,54 +31,9 @@ impl HintExtractor {
     }
 }
 
-/// Extract a failing test name from a structured compiler snippet ONLY when an explicit
-/// `#[test]` (or `#[...::test]` / `#[rstest]`) attribute precedes the `fn` declaration.
-pub(crate) fn extract_annotated_test_from_snippet(snippet: &str) -> Option<String> {
-    let mut saw_test_attr = false;
-    for line in snippet.lines() {
-        let code = snippet_code_part(line);
-        if saw_test_attr && let Some(name) = parse_snippet_fn_name(line) {
-            return Some(cap_field(name));
-        }
-        if is_test_attribute(code) {
-            saw_test_attr = true;
-        } else if !code.is_empty() && !code.starts_with("#[") {
-            saw_test_attr = false;
-        }
-    }
-    None
-}
-
 pub(crate) fn cap_field(value: String) -> String {
     let (capped, _) = truncate_utf8(&value, MAX_HINT_FIELD_BYTES);
     capped.to_owned()
-}
-
-fn snippet_code_part(line: &str) -> &str {
-    line.split_once('|').map_or(line, |(_, rhs)| rhs).trim()
-}
-
-fn is_test_attribute(code: &str) -> bool {
-    if !code.starts_with("#[") || !code.ends_with(']') {
-        return false;
-    }
-    let inner = code[2..code.len() - 1].trim();
-    let head = inner.split('(').next().unwrap_or(inner).trim();
-    head == "test" || head.ends_with("::test") || head == "rstest"
-}
-
-fn parse_snippet_fn_name(line: &str) -> Option<String> {
-    let code = snippet_code_part(line);
-    let rest = code
-        .strip_prefix("fn ")
-        .or_else(|| code.strip_prefix("async fn "))
-        .or_else(|| code.strip_prefix("pub fn "))
-        .or_else(|| code.strip_prefix("pub(crate) fn "))?;
-    let name: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    (!name.is_empty() && name != "main").then_some(name)
 }
 
 fn parse_error_code(line: &str) -> Option<String> {
@@ -217,6 +159,8 @@ fn split_colon_location(text: &str) -> Option<(String, u64)> {
     (!before_last.is_empty()).then(|| (before_last.replace('\\', "/"), last_num))
 }
 
+/// Extract a failing test identifier ONLY from explicit test-runner failure markers.
+/// Never guesses from compiler `#[test] fn` snippets or arbitrary panic thread names.
 fn parse_failing_test(line: &str) -> Option<String> {
     let t = line.trim();
     if (t.starts_with("FAIL [") || t.starts_with("TIMEOUT [") || t.starts_with("LEAK ["))
@@ -237,14 +181,6 @@ fn parse_failing_test(line: &str) -> Option<String> {
     {
         return Some(leaf_ident(name.trim()));
     }
-    if let Some(rest) = t.strip_prefix("thread '")
-        && let Some((thread_name, _)) = rest.split_once("' panicked at")
-        && thread_name != "main"
-        && thread_name != "unnamed"
-        && !thread_name.starts_with("tokio-runtime")
-    {
-        return Some(leaf_ident(thread_name));
-    }
     if let Some(rest) = t.strip_prefix("FAILED ")
         && let Some(target) = rest.split_whitespace().next()
         && target.contains("::")
@@ -255,6 +191,15 @@ fn parse_failing_test(line: &str) -> Option<String> {
         && target.contains("::")
     {
         return Some(leaf_ident(target.trim()));
+    }
+    if let Some(rest) = t
+        .strip_prefix("(fail) ")
+        .or_else(|| t.strip_prefix("✗ "))
+        .or_else(|| t.strip_prefix("× "))
+        && let Some(name) = rest.split_whitespace().next()
+        && !name.is_empty()
+    {
+        return Some(leaf_ident(name));
     }
     None
 }

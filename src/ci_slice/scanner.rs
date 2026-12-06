@@ -1,25 +1,50 @@
-//! Bounded-memory incremental line scanner for `engram-lens ci-slice`.
+//! Bounded-memory incremental line scanner with overflow-tail anchor scanning.
 
 use super::{
-    Anchor, FailureHints, HARD_MAX_SLICE_LINES, Outcome, RetainedLine, SliceResult, SliceStats,
+    Anchor, FailureHints, HARD_MAX_SLICE_LINES, RetainedLine,
+    ansi::clean_line_segments,
     cargo_json::{CargoFinal, CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::{
-        classify_anchor, clean_line, is_green_signal, is_noise_line, is_warning_continuation,
-        is_warning_start,
+        classify_anchor, find_embedded_anchor_offset, is_green_signal, is_noise_line,
+        is_warning_continuation, is_warning_start,
     },
-    envelope::{Sha256, build_window, truncate_utf8},
+    envelope::truncate_utf8,
     hints::HintExtractor,
+    sha256::Sha256,
 };
 use std::{collections::VecDeque, io, time::Instant};
 
 const MAX_RAW_LINE_BYTES: usize = 16 * 1024;
+const MAX_RETAINED_LINE_BYTES: usize = 1024;
+const OVERFLOW_TAIL_LIMIT: usize = 4 * 1024;
+const OVERFLOW_TAIL_KEEP: usize = 2 * 1024;
+const MAX_OVERFLOW_ANCHORS: usize = 4;
 const MAX_REPORTED_ANCHORS: usize = 16;
 const MAX_ANCHOR_TEXT_BYTES: usize = 200;
 const MAX_RETAINED_HEAD: usize = 400;
 const MAX_RETAINED_TAIL: usize = 120;
 const CONTEXT_BEFORE: usize = 4;
 const CONTEXT_AFTER: usize = 14;
+
+pub(crate) struct ScanOutput {
+    pub input_lines: usize,
+    pub input_bytes: usize,
+    pub non_ws_lines: usize,
+    pub stream_capped: bool,
+    pub line_capped: bool,
+    pub ansi_stripped: bool,
+    pub malformed_escape: bool,
+    pub completed_clean: bool,
+    pub unexplained_lines: usize,
+    pub input_sha256: String,
+    pub cargo_final: CargoFinal,
+    pub plain_hints: FailureHints,
+    pub anchors: Vec<Anchor>,
+    pub retained: (Vec<RetainedLine>, bool),
+    pub green_tail: Vec<RetainedLine>,
+    pub unknown_tail: Vec<RetainedLine>,
+}
 
 pub(crate) struct Scanner {
     max_stream_bytes: usize,
@@ -28,8 +53,11 @@ pub(crate) struct Scanner {
     input_lines: usize,
     non_ws_lines: usize,
     line_buf: Vec<u8>,
+    overflow_tail: Vec<u8>,
+    overflow_anchors: Vec<String>,
     cur_line_overflow: bool,
-    input_truncated: bool,
+    stream_capped: bool,
+    line_capped: bool,
     ansi_stripped: bool,
     malformed_escape: bool,
     cargo: CargoJsonTracker,
@@ -43,7 +71,7 @@ pub(crate) struct Scanner {
     post_context_left: usize,
     green_tail: VecDeque<RetainedLine>,
     unknown_tail: VecDeque<RetainedLine>,
-    saw_green_signal: bool,
+    completed_clean: bool,
     in_warning_block: bool,
     unexplained_lines: usize,
 }
@@ -57,8 +85,11 @@ impl Scanner {
             input_lines: 0,
             non_ws_lines: 0,
             line_buf: Vec::with_capacity(512),
+            overflow_tail: Vec::new(),
+            overflow_anchors: Vec::new(),
             cur_line_overflow: false,
-            input_truncated: false,
+            stream_capped: false,
+            line_capped: false,
             ansi_stripped: false,
             malformed_escape: false,
             cargo: CargoJsonTracker::default(),
@@ -72,13 +103,12 @@ impl Scanner {
             post_context_left: 0,
             green_tail: VecDeque::with_capacity(4),
             unknown_tail: VecDeque::with_capacity(HARD_MAX_SLICE_LINES + 1),
-            saw_green_signal: false,
+            completed_clean: false,
             in_warning_block: false,
             unexplained_lines: 0,
         }
     }
 
-    /// Returns `true` when `max_stream_bytes` is reached and scanning should stop.
     pub(crate) fn feed_chunk(&mut self, chunk: &[u8], deadline: Instant) -> io::Result<bool> {
         let remaining = self.max_stream_bytes.saturating_sub(self.input_bytes);
         let (slice, capped) = if chunk.len() > remaining {
@@ -88,7 +118,7 @@ impl Scanner {
         };
         self.sha.update(slice);
         self.input_bytes += slice.len();
-        self.input_truncated |= capped;
+        self.stream_capped |= capped;
 
         let mut start = 0usize;
         for (idx, &byte) in slice.iter().enumerate() {
@@ -107,57 +137,115 @@ impl Scanner {
         Ok(capped)
     }
 
-    fn append_line_bytes(&mut self, bytes: &[u8]) {
-        if self.cur_line_overflow || bytes.is_empty() {
+    fn append_line_bytes(&mut self, mut bytes: &[u8]) {
+        if bytes.is_empty() {
             return;
         }
-        let room = MAX_RAW_LINE_BYTES.saturating_sub(self.line_buf.len());
-        if bytes.len() > room {
+        if !self.cur_line_overflow {
+            let room = MAX_RAW_LINE_BYTES.saturating_sub(self.line_buf.len());
+            if bytes.len() <= room {
+                self.line_buf.extend_from_slice(bytes);
+                return;
+            }
             self.line_buf.extend_from_slice(&bytes[..room]);
+            bytes = &bytes[room..];
             self.cur_line_overflow = true;
-            self.input_truncated = true;
-        } else {
-            self.line_buf.extend_from_slice(bytes);
+            self.line_capped = true;
+        }
+        for part in bytes.chunks(OVERFLOW_TAIL_KEEP) {
+            self.overflow_tail.extend_from_slice(part);
+            if self.overflow_tail.len() > OVERFLOW_TAIL_LIMIT {
+                self.harvest_overflow_anchor();
+                let drop_len = self.overflow_tail.len() - OVERFLOW_TAIL_KEEP;
+                self.overflow_tail.drain(..drop_len);
+            }
+        }
+    }
+
+    fn harvest_overflow_anchor(&mut self) {
+        if self.overflow_anchors.len() >= MAX_OVERFLOW_ANCHORS || self.overflow_tail.is_empty() {
+            return;
+        }
+        let lossy = String::from_utf8_lossy(&self.overflow_tail);
+        if let Some(pos) = find_embedded_anchor_offset(&lossy) {
+            let (snippet, _) = truncate_utf8(&lossy[pos..], 512);
+            let trimmed = snippet.trim();
+            if !trimmed.is_empty()
+                && self.overflow_anchors.last().map(String::as_str) != Some(trimmed)
+            {
+                self.overflow_anchors.push(trimmed.to_owned());
+            }
         }
     }
 
     fn flush_line(&mut self) {
         self.input_lines += 1;
         let line_no = self.input_lines;
+        let had_overflow = self.cur_line_overflow;
         self.cur_line_overflow = false;
-        if self.line_buf.is_empty() {
+        if had_overflow {
+            self.harvest_overflow_anchor();
+        }
+        let overflow_tail = std::mem::take(&mut self.overflow_tail);
+        let overflow_anchors = std::mem::take(&mut self.overflow_anchors);
+
+        if self.line_buf.is_empty() && !had_overflow {
             self.handle_blank_line(line_no);
             return;
         }
+
+        let cargo_res = if !had_overflow {
+            self.cargo.feed_raw_line(line_no, &self.line_buf)
+        } else if self
+            .line_buf
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+            == Some(&b'{')
+        {
+            self.cargo.feed_raw_line(line_no, b"{")
+        } else {
+            CargoLineResult::PlainText
+        };
+
         let cleaned = {
             let raw = String::from_utf8_lossy(&self.line_buf);
-            clean_line(&raw)
+            clean_line_segments(&raw)
         };
         self.line_buf.clear();
         self.ansi_stripped |= cleaned.had_ansi;
         self.malformed_escape |= cleaned.malformed_escape;
 
-        if cleaned.text.trim().is_empty() {
-            self.handle_blank_line(line_no);
+        if self.handle_cargo_result(line_no, cargo_res, &cleaned.segments) {
+            self.process_overflow_segments(line_no, &overflow_anchors, &overflow_tail);
             return;
         }
-        self.non_ws_lines += 1;
+        for seg in cleaned.segments {
+            self.process_plain_segment(line_no, seg);
+        }
+        self.process_overflow_segments(line_no, &overflow_anchors, &overflow_tail);
+    }
 
-        if self.handle_cargo_line(line_no, &cleaned.text) {
-            return;
-        }
-        if let Some(kind) = classify_anchor(&cleaned.text) {
-            self.handle_anchor_line(kind, line_no, cleaned.text);
-            return;
-        }
-        if self.post_context_left > 0 {
-            self.post_context_left -= 1;
-            self.hints.feed_line(&cleaned.text);
-            if !is_noise_line(&cleaned.text) {
-                self.push_retained(RetainedLine::plain(line_no, cleaned.text.clone()));
+    fn process_overflow_segments(&mut self, line_no: usize, anchors: &[String], tail: &[u8]) {
+        for raw_anchor in anchors {
+            let cleaned = clean_line_segments(raw_anchor);
+            self.ansi_stripped |= cleaned.had_ansi;
+            self.malformed_escape |= cleaned.malformed_escape;
+            for seg in cleaned.segments {
+                self.process_plain_segment(line_no, seg);
             }
         }
-        self.classify_non_anchor(line_no, cleaned.text);
+        if anchors.is_empty() && !tail.is_empty() {
+            let lossy = String::from_utf8_lossy(tail);
+            let cleaned = clean_line_segments(&lossy);
+            self.ansi_stripped |= cleaned.had_ansi;
+            self.malformed_escape |= cleaned.malformed_escape;
+            for seg in cleaned.segments {
+                let (capped, _) = truncate_utf8(&seg, 512);
+                if !capped.trim().is_empty() {
+                    self.process_plain_segment(line_no, capped.to_owned());
+                }
+            }
+        }
     }
 
     fn handle_blank_line(&mut self, line_no: usize) {
@@ -173,40 +261,75 @@ impl Scanner {
         }
     }
 
-    fn handle_cargo_line(&mut self, line_no: usize, text: &str) -> bool {
-        match self.cargo.feed_line(line_no, text) {
-            CargoLineResult::BenignJson => true,
+    fn handle_cargo_result(
+        &mut self,
+        line_no: usize,
+        res: CargoLineResult,
+        segments: &[String],
+    ) -> bool {
+        match res {
+            CargoLineResult::PlainText => false,
+            CargoLineResult::BenignJson => {
+                self.non_ws_lines += 1;
+                true
+            }
             CargoLineResult::FailureJson {
                 rendered_lines,
                 anchor_text,
             } => {
+                self.non_ws_lines += 1;
+                self.completed_clean = false;
                 self.push_anchor("cargo_json_error", line_no, &anchor_text);
                 for (i, rline) in rendered_lines.into_iter().enumerate() {
                     self.push_retained(RetainedLine {
                         line_no,
-                        text: rline,
+                        text: cap_line(rline),
                         is_anchor: i == 0,
                     });
                 }
                 true
             }
             CargoLineResult::UnknownOrMalformedJson => {
+                self.non_ws_lines += 1;
+                self.completed_clean = false;
                 self.unexplained_lines += 1;
-                let item = RetainedLine::plain(line_no, text.to_owned());
-                if self.post_context_left > 0 {
-                    self.post_context_left -= 1;
-                    self.push_retained(item.clone());
-                }
+                let text = cap_line(segments.first().cloned().unwrap_or_default());
+                let item = RetainedLine {
+                    line_no,
+                    text,
+                    is_anchor: true,
+                };
+                self.push_retained(item.clone());
                 push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
                 push_ring(&mut self.pre_context, item, CONTEXT_BEFORE);
                 true
             }
-            CargoLineResult::PlainText => false,
         }
+    }
+
+    fn process_plain_segment(&mut self, line_no: usize, text: String) {
+        if text.trim().is_empty() {
+            self.handle_blank_line(line_no);
+            return;
+        }
+        self.non_ws_lines += 1;
+        if let Some(kind) = classify_anchor(&text) {
+            self.handle_anchor_line(kind, line_no, text);
+            return;
+        }
+        if self.post_context_left > 0 {
+            self.post_context_left -= 1;
+            self.hints.feed_line(&text);
+            if !is_noise_line(&text) {
+                self.push_retained(RetainedLine::plain(line_no, cap_line(text.clone())));
+            }
+        }
+        self.classify_non_anchor(line_no, text);
     }
 
     fn handle_anchor_line(&mut self, kind: &'static str, line_no: usize, text: String) {
         self.in_warning_block = false;
+        self.completed_clean = false;
         self.push_anchor(kind, line_no, text.trim());
         let pending: Vec<RetainedLine> = self.pre_context.drain(..).collect();
         for prev in pending {
@@ -218,38 +341,32 @@ impl Scanner {
         self.hints.feed_line(&text);
         self.push_retained(RetainedLine {
             line_no,
-            text,
+            text: cap_line(text),
             is_anchor: true,
         });
         self.post_context_left = CONTEXT_AFTER;
     }
 
     fn classify_non_anchor(&mut self, line_no: usize, text: String) {
-        if is_warning_start(&text) {
+        let item = RetainedLine::plain(line_no, cap_line(text));
+        if is_warning_start(&item.text) {
             self.in_warning_block = true;
-            push_ring(
-                &mut self.unknown_tail,
-                RetainedLine::plain(line_no, text),
-                HARD_MAX_SLICE_LINES,
-            );
-        } else if is_green_signal(&text) {
+            self.completed_clean = false;
+            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
+        } else if is_green_signal(&item.text) {
             self.in_warning_block = false;
-            self.saw_green_signal = true;
-            let item = RetainedLine::plain(line_no, text);
+            self.completed_clean = true;
             push_ring(&mut self.green_tail, item.clone(), 3);
             push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
-        } else if is_noise_line(&text) {
+        } else if is_noise_line(&item.text) {
             self.in_warning_block = false;
-        } else if self.in_warning_block && is_warning_continuation(&text) {
-            push_ring(
-                &mut self.unknown_tail,
-                RetainedLine::plain(line_no, text),
-                HARD_MAX_SLICE_LINES,
-            );
+            self.completed_clean = false;
+        } else if self.in_warning_block && is_warning_continuation(&item.text) {
+            push_ring(&mut self.unknown_tail, item, HARD_MAX_SLICE_LINES);
         } else {
             self.in_warning_block = false;
+            self.completed_clean = false;
             self.unexplained_lines += 1;
-            let item = RetainedLine::plain(line_no, text);
             push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
             push_ring(&mut self.pre_context, item, CONTEXT_BEFORE);
         }
@@ -291,122 +408,43 @@ impl Scanner {
         }
     }
 
-    pub(crate) fn finish(
-        mut self,
-        max_lines: usize,
-        max_bytes: usize,
-    ) -> io::Result<(SliceResult, Vec<RetainedLine>)> {
+    pub(crate) fn into_output(mut self) -> ScanOutput {
         if !self.line_buf.is_empty() || self.cur_line_overflow {
             self.flush_line();
         }
+        let input_truncated = self.stream_capped || self.line_capped;
         let retained = collect_retained(
             &self.retained_head,
             &self.retained_tail,
             self.retained_dropped,
         );
-        let input_sha256 = self.sha.finish();
-        let cargo_final = self
-            .cargo
-            .finalize(self.input_truncated, self.malformed_escape);
-        let plain_hints = self.hints.finish();
-
-        let (stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
-            match cargo_final {
-                CargoFinal::ResolvedClean => no_failure(true, Outcome::Clean, Vec::new(), false),
-                CargoFinal::ResolvedError {
-                    failure,
-                    rendered_lines,
-                    anchor_line,
-                    anchor_text,
-                } => {
-                    let lines = rendered_lines
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, text)| RetainedLine {
-                            line_no: anchor_line,
-                            text,
-                            is_anchor: i == 0,
-                        })
-                        .collect();
-                    let anchor = Anchor {
-                        kind: "cargo_json_error",
-                        line: anchor_line,
-                        text: anchor_text,
-                    };
-                    (true, Outcome::Failure, failure, vec![anchor], lines, false)
-                }
-                CargoFinal::Unresolved {
-                    has_failure,
-                    fallback_failure,
-                } => {
-                    let (mut lines, overflowed) = retained;
-                    if lines.is_empty() {
-                        lines = self.unknown_tail.into_iter().collect();
-                    }
-                    let outcome = if has_failure || !self.anchors.is_empty() {
-                        Outcome::Failure
-                    } else {
-                        Outcome::Unknown
-                    };
-                    let hints = merge_hints(fallback_failure, plain_hints);
-                    (false, outcome, hints, self.anchors, lines, overflowed)
-                }
-                CargoFinal::NotCargo => {
-                    let clean_ok = !self.input_truncated && !self.malformed_escape;
-                    if self.non_ws_lines == 0 && clean_ok {
-                        no_failure(true, Outcome::Empty, Vec::new(), false)
-                    } else if !self.anchors.is_empty() {
-                        (
-                            false,
-                            Outcome::Failure,
-                            plain_hints,
-                            self.anchors,
-                            retained.0,
-                            retained.1,
-                        )
-                    } else if self.saw_green_signal && self.unexplained_lines == 0 && clean_ok {
-                        no_failure(
-                            true,
-                            Outcome::Clean,
-                            self.green_tail.into_iter().collect(),
-                            false,
-                        )
-                    } else {
-                        let lines: Vec<RetainedLine> = self.unknown_tail.into_iter().collect();
-                        let clipped = self.non_ws_lines > lines.len();
-                        no_failure(false, Outcome::Unknown, lines, clipped)
-                    }
-                }
-            };
-
-        let (window, win_trunc) = build_window(&window_lines, max_lines, max_bytes);
-        let kept_lines = if window.is_empty() {
-            0
-        } else {
-            window.lines().count()
-        };
-        let kept_bytes = window.len();
-        let result = SliceResult {
-            stage0_resolved,
-            outcome,
-            failure,
-            stats: SliceStats {
-                input_lines: self.input_lines,
-                input_bytes: self.input_bytes,
-                kept_lines,
-                kept_bytes,
-                dropped_lines: self.input_lines.saturating_sub(kept_lines),
-                ansi_stripped: self.ansi_stripped,
-                truncated: self.input_truncated || extra_trunc || win_trunc,
-                approx_raw_tokens: self.input_bytes.div_ceil(4),
-                approx_emitted_tokens: kept_bytes.div_ceil(4),
-                input_sha256,
-            },
-            anchors,
-            window,
-        };
-        Ok((result, window_lines))
+        ScanOutput {
+            input_lines: self.input_lines,
+            input_bytes: self.input_bytes,
+            non_ws_lines: self.non_ws_lines,
+            stream_capped: self.stream_capped,
+            line_capped: self.line_capped,
+            ansi_stripped: self.ansi_stripped,
+            malformed_escape: self.malformed_escape,
+            completed_clean: self.completed_clean,
+            unexplained_lines: self.unexplained_lines,
+            input_sha256: self.sha.finish(),
+            cargo_final: self.cargo.finalize(input_truncated, self.malformed_escape),
+            plain_hints: self.hints.finish(),
+            anchors: self.anchors,
+            retained,
+            green_tail: self.green_tail.into_iter().collect(),
+            unknown_tail: self.unknown_tail.into_iter().collect(),
+        }
     }
+}
+
+fn cap_line(text: String) -> String {
+    if text.len() <= MAX_RETAINED_LINE_BYTES {
+        return text;
+    }
+    let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
+    format!("{cut}...")
 }
 
 fn collect_retained(
@@ -423,40 +461,6 @@ fn collect_retained(
     }
     out.extend(tail.iter().cloned());
     (out, overflowed)
-}
-
-fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {
-    FailureHints {
-        error_code: primary.error_code.or(fallback.error_code),
-        primary_file: primary.primary_file.or(fallback.primary_file),
-        line_number: primary.line_number.or(fallback.line_number),
-        failing_test: primary.failing_test.or(fallback.failing_test),
-    }
-}
-
-type OutcomeTuple = (
-    bool,
-    Outcome,
-    FailureHints,
-    Vec<Anchor>,
-    Vec<RetainedLine>,
-    bool,
-);
-
-fn no_failure(
-    resolved: bool,
-    outcome: Outcome,
-    lines: Vec<RetainedLine>,
-    extra_trunc: bool,
-) -> OutcomeTuple {
-    (
-        resolved,
-        outcome,
-        FailureHints::default(),
-        Vec::new(),
-        lines,
-        extra_trunc,
-    )
 }
 
 fn push_ring<T>(ring: &mut VecDeque<T>, item: T, cap: usize) {

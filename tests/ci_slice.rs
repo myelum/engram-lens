@@ -952,6 +952,110 @@ fn ci_slice_r4_all_eight_regression_cases() {
 }
 
 #[test]
+fn ci_slice_r5_all_six_regression_cases() {
+    // R5 P0-1 & P0-2: strict durations, no duplicate counts, consistent nextest totals,
+    // and strict Cargo Finished grammar.
+    for sample in [
+        "test result: ok. 1 passed; 0 failed; finished in 1..2s\n",
+        "test result: ok. 1 passed; 2 passed; 0 failed\n",
+        "Summary [1s] 999 tests run: 1 passed\n",
+        "=== 1 passed, 999 passed in 1s ===\n",
+        "Finished dev profile [unoptimized] target(s) in 1s disk crashed 2s\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "sample={sample:?}"
+        );
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "sample={sample:?}");
+    }
+
+    // R5 P1-3: overflow CR segment with panic or Segmentation fault past byte 512 is preserved.
+    let mut long_panic = vec![b'x'; 16_384];
+    long_panic.extend_from_slice(b"\rthread 'test' ");
+    long_panic.extend_from_slice(&vec![b'z'; 600]);
+    long_panic.extend_from_slice(b" panicked at src/lib.rs:1: bad\r");
+    long_panic.extend_from_slice(&vec![b'z'; 5000]);
+    long_panic.push(b'\n');
+    let out_lp = run_stdin(&["ci-slice", "--format", "ir"], &long_panic);
+    let slp = String::from_utf8(out_lp.stdout).unwrap();
+    assert_eq!(jq_eval(&slp, ".outcome"), "failure");
+    assert_eq!(jq_eval(&slp, ".anchors[0].kind"), "rust_panic");
+    assert!(jq_eval(&slp, ".window").contains("panicked at src/lib.rs:1: bad"));
+
+    let mut long_segv = vec![b'x'; 16_384];
+    long_segv.extend_from_slice(b"\r");
+    long_segv.extend_from_slice(&vec![b'z'; 600]);
+    long_segv.extend_from_slice(b" Segmentation fault (core dumped)\r");
+    long_segv.extend_from_slice(&vec![b'z'; 5000]);
+    long_segv.push(b'\n');
+    let out_ls = run_stdin(&["ci-slice", "--format", "ir"], &long_segv);
+    let sls = String::from_utf8(out_ls.stdout).unwrap();
+    assert_eq!(jq_eval(&sls, ".outcome"), "failure");
+    assert!(jq_eval(&sls, ".window").contains("Segmentation fault"));
+
+    // R5 P1-4: `--format text --max-lines 2` on 2-line resolved Cargo error never claims
+    // `stage0_resolved=true` while dropping line 2.
+    let two_line_err = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: bad\\n  --> src/lib.rs:10: critical context\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    let out_t2 = run_stdin(
+        &["--max-lines", "2", "ci-slice", "--format", "text"],
+        two_line_err.as_bytes(),
+    );
+    let st2 = String::from_utf8(out_t2.stdout).unwrap();
+    assert!(st2.lines().count() <= 2);
+    assert!(
+        st2.contains("critical context") || !st2.contains("stage0_resolved=true"),
+        "text output claimed stage0_resolved=true while clipping line 2: {st2:?}"
+    );
+
+    // R5 P1-5: summary-only Cargo error BEFORE specific E0308 must keep E0308 under `--max-lines 1`.
+    let sum_first = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"aborting due to previous error\",\"rendered\":\"error: aborting due to previous error\\n\"}}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"rendered\":\"error[E0308]: mismatched types\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    for fmt in ["ir", "text"] {
+        let out = run_stdin(
+            &["--max-lines", "1", "ci-slice", "--format", fmt],
+            sum_first.as_bytes(),
+        );
+        let s = String::from_utf8(out.stdout).unwrap();
+        let body = if fmt == "ir" {
+            jq_eval(&s, ".window")
+        } else {
+            s
+        };
+        assert!(
+            body.contains("error[E0308]: mismatched types"),
+            "fmt={fmt}: summary displaced E0308 under --max-lines 1: {body:?}"
+        );
+    }
+
+    // R5 P2-6: `--> src/lib.rs:0:7` keeps clean file `src/lib.rs` with line_number: null,
+    // and Cargo JSON span `line_start: 0` normalizes to null.
+    let zero_col = b"error[E0308]: bad\n  --> src/lib.rs:0:7\n";
+    let out_zc = run_stdin(&["ci-slice", "--format", "ir"], zero_col);
+    let szc = String::from_utf8(out_zc.stdout).unwrap();
+    assert_eq!(jq_eval(&szc, ".failure.primary_file"), "src/lib.rs");
+    assert_eq!(jq_eval(&szc, ".failure.line_number"), "null");
+
+    let zero_span = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":0,\"is_primary\":true}],\"rendered\":\"error[E0308]: bad\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    let out_zs = run_stdin(&["ci-slice", "--format", "ir"], zero_span.as_bytes());
+    let szs = String::from_utf8(out_zs.stdout).unwrap();
+    assert_eq!(jq_eval(&szs, ".failure.primary_file"), "src/lib.rs");
+    assert_eq!(jq_eval(&szs, ".failure.line_number"), "null");
+}
+
+#[test]
 fn ci_slice_p0_2_p1_5_p1_6_p2_1_streaming_timeout_newlines_and_escapes() {
     // P0-2: >16 MiB log with failure at the very end must NOT be hidden as clean.
     let mut big = Vec::with_capacity(17 * 1024 * 1024 + 256);

@@ -6,10 +6,11 @@ use super::{
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::{
-        classify_anchor, find_embedded_anchor_offset, is_green_signal, is_noise_line,
+        classify_anchor, extract_anchor_snippet, find_embedded_anchor_offset, is_noise_line,
         is_warning_continuation, is_warning_start,
     },
     envelope::truncate_utf8,
+    green::is_green_signal,
     hints::HintExtractor,
     sha256::Sha256,
 };
@@ -140,8 +141,9 @@ impl Scanner {
         for cr_seg in lossy.split('\r') {
             let cleaned_seg = clean_line(cr_seg).text;
             if classify_anchor(&cleaned_seg).is_some() {
-                let (snippet, _) = truncate_utf8(cleaned_seg.trim(), 512);
-                record_overflow_anchor(&mut self.overflow_anchors, snippet);
+                // P1-3: center the 512B snippet on the matched marker so reclassification keeps it.
+                let snippet = extract_anchor_snippet(&cleaned_seg, 512);
+                record_overflow_anchor(&mut self.overflow_anchors, &snippet);
                 continue;
             }
             let mut offset = 0usize;

@@ -42,6 +42,7 @@ struct PrimaryError {
     failure: FailureHints,
     line_no: usize,
     anchor_text: String,
+    rendered_lines: Vec<String>,
     has_usable_content: bool,
 }
 
@@ -180,7 +181,6 @@ impl CargoJsonTracker {
                     && hints.error_code.is_none()
                     && (raw_msg.starts_with("aborting due to")
                         || raw_msg.starts_with("could not compile"));
-                self.push_rendered(&lines);
                 if !is_summary_only {
                     self.specific_error_count += 1;
                     if self.primary_error.is_none() {
@@ -192,9 +192,12 @@ impl CargoJsonTracker {
                             failure: hints,
                             line_no,
                             anchor_text: summary_text.clone(),
+                            rendered_lines: lines.clone(),
                             has_usable_content: has_usable,
                         });
                     }
+                } else {
+                    self.push_rendered(&lines);
                 }
                 CargoLineResult::FailureJson {
                     rendered_lines: lines,
@@ -246,9 +249,20 @@ impl CargoJsonTracker {
                 && !input_truncated
                 && !malformed_escape;
             if short_circuit {
+                // P1-5: place the selected specific error's rendered lines FIRST so primary
+                // priority always goes to the specific diagnostic rather than summary-only lines.
+                let mut ordered = primary.rendered_lines;
+                for line in self.rendered_lines {
+                    if ordered.len() >= MAX_RENDERED_LINES {
+                        break;
+                    }
+                    if !ordered.contains(&line) {
+                        ordered.push(line);
+                    }
+                }
                 return CargoFinal::ResolvedError {
                     failure: primary.failure,
-                    rendered_lines: self.rendered_lines,
+                    rendered_lines: ordered,
                     anchor_line: primary.line_no,
                     anchor_text: primary.anchor_text,
                 };
@@ -336,7 +350,8 @@ fn extract_compiler_message(
         .map(|s| cap_field(s.replace('\\', "/")));
     let line_number = primary_span
         .and_then(|s| s.get("line_start"))
-        .and_then(JsonValue::as_u64);
+        .and_then(JsonValue::as_u64)
+        .filter(|&n| n > 0);
     let raw_msg = msg
         .get("message")
         .and_then(JsonValue::as_str)

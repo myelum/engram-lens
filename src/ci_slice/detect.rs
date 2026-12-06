@@ -1,4 +1,9 @@
-//! Strict noise/green/warning classification and failure anchor detection.
+//! Strict noise/warning classification and failure anchor detection.
+
+use super::{
+    envelope::truncate_utf8,
+    green::{contains_suspicious_word, is_valid_duration, parse_ascii_u64},
+};
 
 pub(crate) const EXCEPTIONS: &[&str] = &[
     "AssertionError",
@@ -15,7 +20,6 @@ pub(crate) const EXCEPTIONS: &[&str] = &[
 ];
 
 /// Returns `true` ONLY for strictly validated build/progress/passing-test noise lines.
-/// Never discards lines containing failure keywords or non-standard suffixes.
 pub(crate) fn is_noise_line(line: &str) -> bool {
     let t = line.trim();
     if t.is_empty() || contains_suspicious_word(t) {
@@ -64,7 +68,6 @@ pub(crate) fn is_noise_line(line: &str) -> bool {
 }
 
 /// Strictly match Cargo's `Verb <crate> v<semver> [(<path>)]` or `Verb <N> crates/packages`.
-/// Rejects arbitrary unexplained trailing words such as `Compiling foo v1 disk crashed`.
 fn is_cargo_crate_progress(t: &str) -> bool {
     const CARGO_VERBS: &[&str] = &[
         "Compiling ",
@@ -86,10 +89,7 @@ fn is_cargo_crate_progress(t: &str) -> bool {
         return false;
     };
     let mut parts = rest.splitn(3, ' ');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let Some(second) = parts.next() else {
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
         return false;
     };
     let tail = parts.next().map(str::trim).unwrap_or("");
@@ -107,177 +107,15 @@ fn is_cargo_crate_progress(t: &str) -> bool {
     if valid_crate && valid_ver && valid_tail {
         return true;
     }
-    let valid_count = !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit());
+    let valid_count = parse_ascii_u64(first).is_some();
     let valid_unit = matches!(second, "crate" | "crates" | "package" | "packages");
     let count_tail_ok = tail.is_empty()
-        || (tail.starts_with('(') && ends_with_duration(tail))
+        || (tail.starts_with('(')
+            && tail
+                .rsplit_once(" in ")
+                .is_some_and(|(_, d)| is_valid_duration(d.trim())))
         || tail == "to latest compatible versions";
     valid_count && valid_unit && count_tail_ok
-}
-
-fn ends_with_duration(t: &str) -> bool {
-    let Some(last) = t.split_whitespace().last() else {
-        return false;
-    };
-    let num_part = last
-        .strip_suffix("ms")
-        .or_else(|| last.strip_suffix('s'))
-        .or_else(|| last.strip_suffix('m'));
-    let Some(num) = num_part else {
-        return false;
-    };
-    !num.is_empty()
-        && num.bytes().any(|b| b.is_ascii_digit())
-        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-}
-
-fn contains_suspicious_word(t: &str) -> bool {
-    t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|w| matches!(w.len(), 5..=8))
-        .any(|w| {
-            w.eq_ignore_ascii_case("failed")
-                || w.eq_ignore_ascii_case("error")
-                || w.eq_ignore_ascii_case("errors")
-                || w.eq_ignore_ascii_case("panic")
-                || w.eq_ignore_ascii_case("panicked")
-                || w.eq_ignore_ascii_case("fatal")
-                || w.eq_ignore_ascii_case("aborted")
-                || w.eq_ignore_ascii_case("segfault")
-        })
-}
-
-/// Returns `true` ONLY for strictly validated overall clean completion signals.
-/// Every clause to the end of the line must match the expected completion grammar.
-pub(crate) fn is_green_signal(line: &str) -> bool {
-    let t = line.trim();
-    if t.starts_with("Finished ") {
-        let cargo_shape =
-            (t.contains(" profile ") || t.contains(" target(s) in ")) && ends_with_duration(t);
-        return cargo_shape && !contains_suspicious_word(t);
-    }
-    if t == "EXIT_CODE=0" {
-        return true;
-    }
-    if let Some(rest) = t.strip_prefix("test result: ok.") {
-        return is_valid_libtest_ok(rest);
-    }
-    if let Some(rest) = t.strip_prefix("Summary [") {
-        return is_valid_nextest_ok(rest);
-    }
-    if t.starts_with("===") && t.ends_with("===") {
-        return is_valid_pytest_ok(t);
-    }
-    false
-}
-
-fn is_valid_libtest_ok(rest: &str) -> bool {
-    let (mut saw_passed, mut saw_zero_failed) = (false, false);
-    for clause in rest.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-        if let Some(dur) = clause.strip_prefix("finished in ") {
-            if dur.split_whitespace().count() != 1 || !ends_with_duration(dur) {
-                return false;
-            }
-            continue;
-        }
-        if let Some(num) = clause.strip_suffix(" filtered out") {
-            if parse_ascii_u64(num).is_none() {
-                return false;
-            }
-            continue;
-        }
-        let Some((n, label)) = parse_count_label(clause) else {
-            return false;
-        };
-        match label {
-            "passed" => saw_passed = true,
-            "failed" if n == 0 => saw_zero_failed = true,
-            "ignored" | "measured" => {}
-            _ => return false,
-        }
-    }
-    saw_passed && saw_zero_failed
-}
-
-fn is_valid_nextest_ok(rest: &str) -> bool {
-    let Some((dur_part, after_bracket)) = rest.split_once(']') else {
-        return false;
-    };
-    let dur = dur_part.trim();
-    let Some((run_part, clauses)) = after_bracket.split_once(':') else {
-        return false;
-    };
-    let mut rt = run_part.split_whitespace();
-    let run_ok = matches!(
-        (
-            rt.next().and_then(parse_ascii_u64),
-            rt.next(),
-            rt.next(),
-            rt.next()
-        ),
-        (Some(_), Some("test" | "tests"), Some("run"), None)
-    );
-    if !run_ok
-        || dur.split_whitespace().count() != 1
-        || !ends_with_duration(dur)
-        || clauses.contains(';')
-    {
-        return false;
-    }
-    let mut saw_passed = false;
-    for clause in clauses.split(',').map(str::trim) {
-        if let Some(num) = clause.strip_suffix(" timed out") {
-            if parse_ascii_u64(num) != Some(0) {
-                return false;
-            }
-            continue;
-        }
-        let Some((n, label)) = parse_count_label(clause) else {
-            return false;
-        };
-        match label {
-            "passed" => saw_passed = true,
-            "failed" | "leaked" if n == 0 => {}
-            "skipped" => {}
-            _ => return false,
-        }
-    }
-    saw_passed
-}
-
-fn is_valid_pytest_ok(line: &str) -> bool {
-    let Some((counts, dur)) = line.trim_matches('=').trim().rsplit_once(" in ") else {
-        return false;
-    };
-    if dur.split_whitespace().count() != 1 || !ends_with_duration(dur) {
-        return false;
-    }
-    let mut saw_passed = false;
-    for clause in counts.split(',').map(str::trim) {
-        let Some((n, label)) = parse_count_label(clause) else {
-            return false;
-        };
-        match label {
-            "passed" => saw_passed = true,
-            "failed" | "error" | "errors" if n == 0 => {}
-            "skipped" | "deselected" | "xfailed" | "warning" | "warnings" => {}
-            _ => return false,
-        }
-    }
-    saw_passed
-}
-
-fn parse_count_label(clause: &str) -> Option<(u64, &str)> {
-    let mut parts = clause.split_whitespace();
-    let n = parse_ascii_u64(parts.next()?)?;
-    let label = parts.next()?;
-    parts.next().is_none().then_some((n, label))
-}
-
-fn parse_ascii_u64(tok: &str) -> Option<u64> {
-    let t = tok.trim();
-    (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| t.parse::<u64>().ok())
-        .flatten()
 }
 
 pub(crate) fn is_warning_start(line: &str) -> bool {
@@ -323,15 +161,47 @@ pub(crate) fn find_embedded_anchor_offset(text: &str) -> Option<usize> {
         "ERROR_",
         "STATUS_",
         "os error ",
+        "Segmentation fault",
+        "undefined reference to ",
+        "ld: error:",
+        "fatal:",
         "SIGSEGV",
         "SIGABRT",
         "SIGBUS",
+        "SIGKILL",
+        "SIGILL",
         "exit status: ",
+        "exit code: ",
         "Diff in ",
         "Traceback (most recent call last):",
         "error TS",
     ];
     MARKERS.iter().filter_map(|m| text.find(m)).min()
+}
+
+/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified long anchor line,
+/// centered/anchored on the identifying failure marker so reclassification never loses it.
+pub(crate) fn extract_anchor_snippet(cleaned: &str, max_len: usize) -> String {
+    let t = cleaned.trim();
+    if t.len() <= max_len {
+        return t.to_owned();
+    }
+    // Preserve Rust panic syntax (`thread '...' panicked at ...`) even if thread name is >512B.
+    if t.starts_with("thread '")
+        && let Some(pos) = t.find(" panicked at ")
+    {
+        let prefix_budget = 64.min(max_len / 4);
+        let (head, _) = truncate_utf8(t, prefix_budget);
+        let tail_budget = max_len.saturating_sub(head.len() + 4);
+        let (tail, _) = truncate_utf8(&t[pos..], tail_budget);
+        return format!("{head}...' {tail}");
+    }
+    if let Some(pos) = find_embedded_anchor_offset(t) {
+        let (slice, _) = truncate_utf8(&t[pos..], max_len);
+        return slice.trim().to_owned();
+    }
+    let (cut, _) = truncate_utf8(t, max_len);
+    cut.to_owned()
 }
 
 /// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.

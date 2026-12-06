@@ -197,7 +197,30 @@ pub(crate) fn render_text(
         return capped.to_owned();
     }
     let body_budget = max_bytes.saturating_sub(header.len() + 2);
-    let (body, _) = build_window(window_lines, max_lines - 1, body_budget);
+    let (body, body_truncated) = build_window(window_lines, max_lines - 1, body_budget);
+    // P1-4: never claim `stage0_resolved=true` on a text failure whose lines were clipped by the header.
+    if result.stage0_resolved && result.outcome == Outcome::Failure && body_truncated {
+        let (full_body, full_truncated) = build_window(window_lines, max_lines, max_bytes);
+        if !full_truncated {
+            let mut out = full_body;
+            if out.len() < max_bytes {
+                out.push('\n');
+            }
+            let (capped, _) = truncate_utf8(&out, max_bytes);
+            return capped.to_owned();
+        }
+        let unres_header = format!(
+            "# ci-slice outcome={} stage0_resolved=false input_lines={} kept_lines={} sha256={sha_short}",
+            result.outcome.as_str(),
+            result.stats.input_lines,
+            body.lines().count(),
+        );
+        let unres_budget = max_bytes.saturating_sub(unres_header.len() + 2);
+        let (unres_body, _) = build_window(window_lines, max_lines - 1, unres_budget);
+        let full = format!("{unres_header}\n{unres_body}\n");
+        let (capped, _) = truncate_utf8(&full, max_bytes);
+        return capped.to_owned();
+    }
     if body.is_empty() {
         let (mut fallback, _) = build_window(window_lines, max_lines, max_bytes);
         if fallback.len() < max_bytes {

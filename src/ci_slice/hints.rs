@@ -102,15 +102,15 @@ fn parse_error_code(line: &str) -> Option<String> {
 fn parse_file_and_line(line: &str) -> Option<(String, Option<u64>)> {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("--> ") {
-        return split_colon_location(rest).map(|(f, l)| (f, Some(l)));
+        return split_colon_location(rest);
     }
     if let Some((_, after)) = t.split_once(" panicked at ") {
         let candidate = after
             .rsplit_once(", ")
             .map_or(after, |(_, rhs)| rhs)
             .trim_end_matches(':');
-        if let Some((f, l)) = split_colon_location(candidate) {
-            return Some((f, Some(l)));
+        if let Some(loc) = split_colon_location(candidate) {
+            return Some(loc);
         }
     }
     if let Some(rest) = t.strip_prefix("::error ")
@@ -126,8 +126,8 @@ fn parse_file_and_line(line: &str) -> Option<(String, Option<u64>)> {
         {
             return Some((path.trim().replace('\\', "/"), (num > 0).then_some(num)));
         }
-        if let Some((f, l)) = split_colon_location(prefix) {
-            return Some((f, Some(l)));
+        if let Some(loc) = split_colon_location(prefix) {
+            return Some(loc);
         }
     }
     if let Some(rest) = t.strip_prefix("File \"")
@@ -155,18 +155,22 @@ fn parse_gha_file_line(meta: &str) -> Option<(String, Option<u64>)> {
     file.map(|f| (f, line_num))
 }
 
-fn split_colon_location(text: &str) -> Option<(String, u64)> {
+fn split_colon_location(text: &str) -> Option<(String, Option<u64>)> {
     let trimmed = text.trim();
     let (before_last, last) = trimmed.rsplit_once(':')?;
     let last_num = last.parse::<u64>().ok()?;
     if let Some((path, line_str)) = before_last.rsplit_once(':')
         && let Ok(line) = line_str.parse::<u64>()
-        && line > 0
         && !path.is_empty()
     {
-        return Some((path.replace('\\', "/"), line));
+        return Some((path.replace('\\', "/"), (line > 0).then_some(line)));
     }
-    (last_num > 0 && !before_last.is_empty()).then(|| (before_last.replace('\\', "/"), last_num))
+    (!before_last.is_empty()).then(|| {
+        (
+            before_last.replace('\\', "/"),
+            (last_num > 0).then_some(last_num),
+        )
+    })
 }
 
 /// Extract a failing test identifier ONLY from explicit test-runner failure markers.

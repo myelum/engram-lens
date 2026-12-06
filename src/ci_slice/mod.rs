@@ -9,6 +9,7 @@ mod ansi;
 mod cargo_json;
 mod detect;
 mod envelope;
+mod green;
 mod hints;
 mod json_parse;
 mod scanner;

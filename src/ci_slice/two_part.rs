@@ -30,18 +30,23 @@ struct TokenRecord {
     is_positive_int: bool,
     sig: [u8; MAX_COUNT_SIG_DIGITS],
     sig_len: u8,
+    sig_clipped: bool,
 }
 
 impl TokenRecord {
-    fn sig_str(&self) -> &str {
-        std::str::from_utf8(&self.sig[..self.sig_len as usize]).unwrap_or("1")
+    fn format_count(&self, kw: &'static str) -> String {
+        let sig = std::str::from_utf8(&self.sig[..self.sig_len as usize]).unwrap_or("1");
+        if self.sig_clipped {
+            format!("{sig}... {kw} (digits clipped)")
+        } else {
+            format!("{sig} {kw}")
+        }
     }
 }
 
 #[derive(Clone)]
 struct CountMatch {
-    count_text: String,
-    keyword: &'static str,
+    rendered: String,
 }
 
 #[derive(Default)]
@@ -55,6 +60,7 @@ struct StreamTokenState {
     curr_total_len: u8,
     curr_sig: [u8; MAX_COUNT_SIG_DIGITS],
     curr_sig_len: u8,
+    curr_sig_clipped: bool,
     prev: Option<TokenRecord>,
 }
 
@@ -74,6 +80,7 @@ impl StreamTokenState {
             self.curr_word_len = 1;
             self.curr_total_len = 1;
             self.curr_sig_len = 0;
+            self.curr_sig_clipped = false;
             if self.curr_has_nonzero {
                 self.curr_sig[0] = byte;
                 self.curr_sig_len = 1;
@@ -89,12 +96,13 @@ impl StreamTokenState {
             self.curr_word_len += 1;
         }
         self.curr_total_len = self.curr_total_len.saturating_add(1);
-        if self.curr_all_digits
-            && self.curr_has_nonzero
-            && (self.curr_sig_len as usize) < self.curr_sig.len()
-        {
-            self.curr_sig[self.curr_sig_len as usize] = byte;
-            self.curr_sig_len += 1;
+        if self.curr_all_digits && self.curr_has_nonzero {
+            if (self.curr_sig_len as usize) < self.curr_sig.len() {
+                self.curr_sig[self.curr_sig_len as usize] = byte;
+                self.curr_sig_len += 1;
+            } else {
+                self.curr_sig_clipped = true;
+            }
         }
     }
 
@@ -127,6 +135,7 @@ impl StreamTokenState {
             is_positive_int: self.curr_all_digits && self.curr_has_nonzero,
             sig: self.curr_sig,
             sig_len: self.curr_sig_len,
+            sig_clipped: self.curr_sig_clipped,
         });
         self.in_token = false;
         matched
@@ -208,8 +217,7 @@ impl TwoPartTracker {
                 && self.count_matches[idx - 2].is_none()
             {
                 self.count_matches[idx - 2] = Some(CountMatch {
-                    count_text: prev.sig_str().to_owned(),
-                    keyword: kw,
+                    rendered: prev.format_count(kw),
                 });
             }
         }
@@ -218,10 +226,7 @@ impl TwoPartTracker {
     fn count_match_for(&self, idx: usize, is_segment_end: bool) -> Option<(&str, String)> {
         let cap = self.captured[idx].as_ref()?;
         if let Some(m) = &self.count_matches[idx - 2] {
-            return Some((
-                cap.text.trim_end(),
-                format!("{} {}", m.count_text, m.keyword),
-            ));
+            return Some((cap.text.trim_end(), m.rendered.clone()));
         }
         if is_segment_end
             && let Some(kw) = self.tokens.current_keyword()
@@ -230,7 +235,7 @@ impl TwoPartTracker {
             && prev.is_positive_int
             && prev.start_pos >= cap.end_pos
         {
-            return Some((cap.text.trim_end(), format!("{} {kw}", prev.sig_str())));
+            return Some((cap.text.trim_end(), prev.format_count(kw)));
         }
         None
     }
@@ -275,16 +280,13 @@ pub(crate) fn harvest_two_part_truncated(
             join_bounded_parts(head, " ... ", &tail, max_len),
         );
     }
-    let trimmed_start = tail_text.trim_start();
-    let lead_ws = tail_text.len() - trimmed_start.len();
-    let tail_t = trimmed_start.trim_end();
-    if tail_t.is_empty() {
+    let tail_t = tail_text.trim_end();
+    if tail_t.trim().is_empty() {
         return out;
     }
-    let tail_t_start = tail_start_pos.saturating_add(lead_ws as u64);
     if is_segment_end
         && let Some((head, end_pos)) = two_part.captured(0)
-        && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
+        && let Some(after) = tail_after_prefix(tail_t, tail_start_pos, end_pos)
         && after.ends_with(" ... FAILED")
     {
         push(
@@ -293,7 +295,7 @@ pub(crate) fn harvest_two_part_truncated(
         );
     }
     if let Some((head, end_pos)) = two_part.captured(1)
-        && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
+        && let Some(after) = tail_after_prefix(tail_t, tail_start_pos, end_pos)
         && let Some(pos) = after.find(" panicked at ")
     {
         push(
@@ -302,7 +304,7 @@ pub(crate) fn harvest_two_part_truncated(
         );
     }
     if let Some((_, end_pos)) = two_part.captured(6)
-        && let Some(after) = tail_after_prefix(tail_t, tail_t_start, end_pos)
+        && let Some(after) = tail_after_prefix(tail_t, tail_start_pos, end_pos)
         && let Some(pos) = after.find(" FAILED [")
     {
         push(
@@ -402,6 +404,69 @@ mod tests {
             let anchors = harvest_two_part_truncated("", &tracker, tail, tail_start, true, 512);
             assert_eq!(anchors.len(), 1, "anchors={anchors:?}");
             assert_eq!(anchors[0].kind, expected_kind);
+        }
+    }
+
+    #[test]
+    fn two_part_tracker_marks_clipped_large_counts_explicitly() {
+        let pad_spaces = " ".repeat(6_000);
+        for (sample, expected_kind, expected_sub, forbidden_sub) in [
+            (
+                format!("Summary [{pad_spaces}1234567890123456 failed"),
+                "test_failure",
+                "1234567890123456 failed",
+                "digits clipped",
+            ),
+            (
+                format!("Summary [{pad_spaces}123456789012345678901234567890 failed"),
+                "test_failure",
+                "1234567890123456... failed (digits clipped)",
+                "1234567890123456 failed",
+            ),
+            (
+                format!("Summary [{pad_spaces}12345678901234567 failed "),
+                "test_failure",
+                "1234567890123456... failed (digits clipped)",
+                "1234567890123456 failed",
+            ),
+            (
+                format!("Summary [{pad_spaces}0000000000000000000001 failed"),
+                "test_failure",
+                " 1 failed",
+                "digits clipped",
+            ),
+            (
+                format!("Found {pad_spaces}123456789012345678901234567890 errors"),
+                "generic_error",
+                "1234567890123456... errors (digits clipped)",
+                "1234567890123456 errors",
+            ),
+        ] {
+            let mut tracker = TwoPartTracker::default();
+            for ch in sample.chars() {
+                tracker.feed_char(ch, true);
+            }
+            let tail = &sample[sample.len() - 2048..];
+            let tail_start = (sample.len() - 2048) as u64;
+            let anchors = harvest_two_part_truncated("", &tracker, tail, tail_start, true, 512);
+            assert_eq!(anchors.len(), 1, "anchors={anchors:?}");
+            assert_eq!(anchors[0].kind, expected_kind);
+            assert!(
+                anchors[0].text.contains(expected_sub),
+                "expected {expected_sub:?} in {:?}",
+                anchors[0].text
+            );
+            assert!(
+                !anchors[0].text.contains(forbidden_sub),
+                "unexpected {forbidden_sub:?} in {:?}",
+                anchors[0].text
+            );
+            assert_eq!(
+                crate::ci_slice::detect::classify_anchor(&anchors[0].text),
+                Some(expected_kind),
+                "clipped anchor must round-trip: {:?}",
+                anchors[0].text
+            );
         }
     }
 }

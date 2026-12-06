@@ -63,14 +63,21 @@ pub(crate) fn is_warning_start(line: &str) -> bool {
         || t.starts_with("::warning")
 }
 
-/// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.
-pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
-    classify_anchor_match(line).map(|m| m.kind)
+/// Classify a cleaned line or open truncated head segment as a failure anchor.
+/// When `is_segment_end` is `false`, end-anchored and right-boundary-sensitive matches
+/// touching the truncation cut are deferred instead of accepted prematurely.
+pub(crate) fn classify_anchor_bounded(line: &str, is_segment_end: bool) -> Option<&'static str> {
+    classify_anchor_match_bounded(line, is_segment_end).map(|m| m.kind)
 }
 
-/// Single authoritative failure anchor classifier returning both anchor kind and matched byte span.
-pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
-    let t = line.trim();
+/// Single authoritative failure anchor classifier with explicit segment-end awareness.
+/// All returned byte spans index into `line.trim()`.
+pub(crate) fn classify_anchor_match_bounded(
+    line: &str,
+    is_segment_end: bool,
+) -> Option<AnchorMatch> {
+    let t_open = line.trim_start();
+    let t = t_open.trim_end();
     if t.is_empty() || is_warning_start(t) {
         return None;
     }
@@ -80,7 +87,7 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
     if let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"]) {
         return Some(m);
     }
-    if let Some(m) = classify_test_failure(t) {
+    if let Some(m) = classify_test_failure(t, t_open, is_segment_end) {
         return Some(m);
     }
     if let Some(rest) = t.strip_prefix("thread '")
@@ -93,7 +100,7 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
             pos..pos + " panicked at ".len(),
         ));
     }
-    if let Some(span) = find_win_error_span(t) {
+    if let Some(span) = find_win_error_span(t, t_open, is_segment_end) {
         return Some(AnchorMatch::single("win_error", span));
     }
     if let Some(pos) = t.find("error TS") {
@@ -102,24 +109,24 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
     if let Some(m) = classify_py_error(t) {
         return Some(m);
     }
-    if let Some(m) = classify_gha_exit_code(t) {
+    if let Some(m) = classify_gha_exit_code(t_open, is_segment_end) {
         return Some(m);
     }
-    classify_generic_failure(t)
+    classify_generic_failure(t, t_open, is_segment_end)
 }
 
-fn classify_gha_exit_code(t: &str) -> Option<AnchorMatch> {
+fn classify_gha_exit_code(t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
     const PREFIX: &str = "Process completed with exit code ";
     let mut offset = 0;
-    while let Some(rel) = t[offset..].find(PREFIX) {
+    while let Some(rel) = t_open[offset..].find(PREFIX) {
         let pos = offset + rel;
         let prefix_end = pos + PREFIX.len();
         offset = prefix_end;
-        let trimmed = t[prefix_end..].trim_start();
+        let trimmed = t_open[prefix_end..].trim_start();
         if trimmed.is_empty() {
             return None;
         }
-        let code_start = t.len() - trimmed.len();
+        let code_start = t_open.len() - trimmed.len();
         let bytes = trimmed.as_bytes();
         let sign_len = usize::from(matches!(bytes[0], b'-' | b'+'));
         let digits_len = bytes[sign_len..]
@@ -138,7 +145,11 @@ fn classify_gha_exit_code(t: &str) -> Option<AnchorMatch> {
             Some(r) => (1, r),
             None => (0, after_digits),
         };
-        if rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
+        let boundary_ok = match rest.chars().next() {
+            None => is_segment_end,
+            Some(c) => c.is_whitespace(),
+        };
+        if !boundary_ok {
             continue;
         }
         let code_len = sign_len + digits_len + dot_len;
@@ -158,7 +169,7 @@ fn match_prefix_any(t: &str, kind: &'static str, prefixes: &[&str]) -> Option<An
         .map(|p| AnchorMatch::single(kind, 0..p.len()))
 }
 
-fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
+fn classify_test_failure(t: &str, t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
     const DIRECT: &[&str] = &[
         "FAIL [",
         "TIMEOUT [",
@@ -175,7 +186,8 @@ fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
     {
         return Some(AnchorMatch::single("test_failure", 0.."FAILED ".len()));
     }
-    if let Some(rest) = t.strip_prefix("test ")
+    if is_segment_end
+        && let Some(rest) = t.strip_prefix("test ")
         && let Some(rel) = rest.len().checked_sub(" ... FAILED".len())
         && rest.ends_with(" ... FAILED")
     {
@@ -187,8 +199,8 @@ fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
         ));
     }
     for prefix in ["test result:", "Summary [", "==="] {
-        if let Some(rest) = t.strip_prefix(prefix)
-            && let Some(span) = find_positive_count_span(rest, "failed")
+        if let Some(rest) = t_open.strip_prefix(prefix)
+            && let Some(span) = find_positive_count_span(rest, "failed", is_segment_end)
         {
             return Some(AnchorMatch::two_part(
                 "test_failure",
@@ -210,7 +222,7 @@ fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
     None
 }
 
-fn find_win_error_span(t: &str) -> Option<Range<usize>> {
+fn find_win_error_span(t: &str, t_open: &str, is_segment_end: bool) -> Option<Range<usize>> {
     const WIN_MARKERS: &[&str] = &[
         "ERROR_SHARING_VIOLATION",
         "ERROR_ACCESS_DENIED",
@@ -226,7 +238,7 @@ fn find_win_error_span(t: &str) -> Option<Range<usize>> {
             return Some(pos..pos + marker.len());
         }
     }
-    find_nonzero_os_error_span(t)
+    find_nonzero_os_error_span(t_open, is_segment_end)
 }
 
 fn classify_py_error(t: &str) -> Option<AnchorMatch> {
@@ -249,7 +261,7 @@ fn classify_py_error(t: &str) -> Option<AnchorMatch> {
     None
 }
 
-fn classify_generic_failure(t: &str) -> Option<AnchorMatch> {
+fn classify_generic_failure(t: &str, t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
     for marker in [
         "undefined reference to ",
         "ld: error:",
@@ -265,14 +277,14 @@ fn classify_generic_failure(t: &str) -> Option<AnchorMatch> {
     if let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
         return Some(m);
     }
-    if let Some(span) = find_signal_token_span(t) {
+    if let Some(span) = find_signal_token_span(t_open, is_segment_end) {
         return Some(AnchorMatch::single("generic_error", span));
     }
-    if let Some(span) = find_nonzero_exit_status_span(t) {
+    if let Some(span) = find_nonzero_exit_status_span(t_open, is_segment_end) {
         return Some(AnchorMatch::single("generic_error", span));
     }
-    if let Some(rest) = t.strip_prefix("Found ")
-        && let Some(span) = find_positive_count_span(rest, "error")
+    if let Some(rest) = t_open.strip_prefix("Found ")
+        && let Some(span) = find_positive_count_span(rest, "error", is_segment_end)
     {
         return Some(AnchorMatch::two_part(
             "generic_error",
@@ -283,33 +295,36 @@ fn classify_generic_failure(t: &str) -> Option<AnchorMatch> {
     None
 }
 
-fn find_signal_token_span(t: &str) -> Option<Range<usize>> {
-    for (start, end, tok) in ascii_alnum_spans(t) {
-        if matches!(tok, "SIGSEGV" | "SIGABRT" | "SIGBUS" | "SIGKILL" | "SIGILL") {
+fn find_signal_token_span(t_open: &str, is_segment_end: bool) -> Option<Range<usize>> {
+    for (start, end, tok) in ascii_alnum_spans(t_open) {
+        if (is_segment_end || end < t_open.len())
+            && matches!(tok, "SIGSEGV" | "SIGABRT" | "SIGBUS" | "SIGKILL" | "SIGILL")
+        {
             return Some(start..end);
         }
     }
     None
 }
 
-fn has_valid_code_boundary(rest: &str) -> bool {
+fn has_valid_code_boundary(rest: &str, is_segment_end: bool) -> bool {
     let mut chars = rest.chars();
     match chars.next() {
-        None => true,
-        Some('.') => chars
-            .next()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';')),
+        None => is_segment_end,
+        Some('.') => match chars.next() {
+            None => is_segment_end,
+            Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';'),
+        },
         Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | ':'),
     }
 }
 
-fn find_nonzero_exit_status_span(t: &str) -> Option<Range<usize>> {
+fn find_nonzero_exit_status_span(t_open: &str, is_segment_end: bool) -> Option<Range<usize>> {
     for prefix in ["exit status: ", "exit status ", "exit code: ", "exit code "] {
         let mut offset = 0;
-        while let Some(rel) = t[offset..].find(prefix) {
+        while let Some(rel) = t_open[offset..].find(prefix) {
             let pos = offset + rel;
             let code_start = pos + prefix.len();
-            let after = &t[code_start..];
+            let after = &t_open[code_start..];
             let bytes = after.as_bytes();
             let sign_len = usize::from(bytes.first().is_some_and(|b| matches!(b, b'-' | b'+')));
             let digits_len = bytes[sign_len..]
@@ -318,7 +333,9 @@ fn find_nonzero_exit_status_span(t: &str) -> Option<Range<usize>> {
                 .count();
             let digits = &after[sign_len..sign_len + digits_len];
             let rest = &after[sign_len + digits_len..];
-            if digits_len > 0 && digits.bytes().any(|b| b != b'0') && has_valid_code_boundary(rest)
+            if digits_len > 0
+                && digits.bytes().any(|b| b != b'0')
+                && has_valid_code_boundary(rest, is_segment_end)
             {
                 return Some(pos..code_start + sign_len + digits_len);
             }
@@ -328,20 +345,20 @@ fn find_nonzero_exit_status_span(t: &str) -> Option<Range<usize>> {
     None
 }
 
-fn find_nonzero_os_error_span(t: &str) -> Option<Range<usize>> {
+fn find_nonzero_os_error_span(t_open: &str, is_segment_end: bool) -> Option<Range<usize>> {
     let prefix = "os error ";
     let mut offset = 0;
-    while let Some(rel) = t[offset..].find(prefix) {
+    while let Some(rel) = t_open[offset..].find(prefix) {
         let pos = offset + rel;
         let digits_start = pos + prefix.len();
-        let digits_len = t[digits_start..]
+        let digits_len = t_open[digits_start..]
             .bytes()
             .take_while(u8::is_ascii_digit)
             .count();
-        let rest = &t[digits_start + digits_len..];
-        if let Ok(code) = t[digits_start..digits_start + digits_len].parse::<u64>()
+        let rest = &t_open[digits_start + digits_len..];
+        if let Ok(code) = t_open[digits_start..digits_start + digits_len].parse::<u64>()
             && code != 0
-            && has_valid_code_boundary(rest)
+            && has_valid_code_boundary(rest, is_segment_end)
         {
             return Some(pos..digits_start + digits_len);
         }
@@ -350,12 +367,17 @@ fn find_nonzero_os_error_span(t: &str) -> Option<Range<usize>> {
     None
 }
 
-pub(crate) fn find_positive_count_span(line: &str, keyword: &str) -> Option<Range<usize>> {
+pub(crate) fn find_positive_count_span(
+    line: &str,
+    keyword: &str,
+    is_segment_end: bool,
+) -> Option<Range<usize>> {
     let mut prev: Option<(usize, usize, &str)> = None;
     for (start, end, tok) in ascii_alnum_spans(line) {
         let matches_kw = tok.eq_ignore_ascii_case(keyword)
             || (keyword == "error" && tok.eq_ignore_ascii_case("errors"));
         if matches_kw
+            && (is_segment_end || end < line.len())
             && let Some((prev_start, _, prev_tok)) = prev
             && is_nonzero_ascii_digits(prev_tok)
         {
@@ -386,6 +408,16 @@ fn ascii_alnum_spans(line: &str) -> impl Iterator<Item = (usize, usize, &str)> {
         }
         Some((start, idx, &line[start..idx]))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
+    classify_anchor_bounded(line, true)
+}
+
+#[cfg(test)]
+pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
+    classify_anchor_match_bounded(line, true)
 }
 
 #[cfg(test)]
@@ -454,6 +486,53 @@ mod tests {
                     m.span.start
                 );
             }
+        }
+    }
+
+    #[test]
+    fn open_truncated_segments_defer_unconfirmed_right_boundary_matches() {
+        for deferred in [
+            "Summary [1 failed",
+            "Found 1 error",
+            "Found 1 errors",
+            "test foo ... FAILED",
+            "test foo ... FAILED   ",
+            "prefix SIGSEGV",
+            "prefix exit status: 1",
+            "prefix exit status: 1.",
+            "prefix os error 32",
+            "prefix os error 32.",
+            "Process completed with exit code 1",
+            "Process completed with exit code 1.",
+        ] {
+            assert_eq!(
+                classify_anchor_bounded(deferred, false),
+                None,
+                "must defer open boundary match for {deferred:?}"
+            );
+            assert!(
+                classify_anchor_bounded(deferred, true).is_some(),
+                "must accept complete match for {deferred:?}"
+            );
+        }
+        for confirmed in [
+            ("Summary [1 failed ", "test_failure"),
+            ("Found 1 error ", "generic_error"),
+            ("Found 1 errors,", "generic_error"),
+            ("prefix SIGSEGV ", "generic_error"),
+            ("prefix exit status: 1 ", "generic_error"),
+            ("prefix exit status: 1. ", "generic_error"),
+            ("prefix os error 32)", "win_error"),
+            ("prefix os error 32. ", "win_error"),
+            ("Process completed with exit code 1 ", "gha_error"),
+            ("Process completed with exit code 1. ", "gha_error"),
+        ] {
+            assert_eq!(
+                classify_anchor_bounded(confirmed.0, false),
+                Some(confirmed.1),
+                "must accept confirmed boundary match for {:?}",
+                confirmed.0
+            );
         }
     }
 }

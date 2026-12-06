@@ -1,6 +1,6 @@
 //! Conservative ANSI/OSC escape stripping, CR segment preservation, and GHA timestamp trimming.
 
-use super::{detect::classify_anchor, noise::is_noise_line};
+use super::{detect::classify_anchor_bounded, noise::is_noise_line};
 
 const MAX_CR_ANCHOR_SEGMENTS: usize = 8;
 const MAX_CR_NON_NOISE_SEGMENTS: usize = 8;
@@ -10,6 +10,7 @@ pub(crate) struct CleanSegment {
     pub text: String,
     pub malformed_escape: bool,
     pub stripped_control: bool,
+    pub is_complete: bool,
 }
 
 pub(crate) struct CleanLine {
@@ -33,8 +34,18 @@ pub(crate) struct CleanLines {
 /// to be omitted. Only verified benign progress/noise segments (`is_noise_line`) without
 /// control-byte or escape anomalies before a later segment are dropped.
 pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
+    clean_line_segments_bounded(raw, true)
+}
+
+/// Like [`clean_line_segments`], but marks the final segment `is_complete: false` when
+/// `final_complete` is `false` (an overflow-truncated head buffer without a trailing `\r`).
+pub(crate) fn clean_line_segments_bounded(raw: &str, final_complete: bool) -> CleanLines {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let trimmed_cr = raw.trim_end_matches('\r');
+    let trimmed_cr = if final_complete {
+        raw.trim_end_matches('\r')
+    } else {
+        raw
+    };
     if !trimmed_cr.contains('\r') {
         let single = clean_segment(trimmed_cr);
         return CleanLines {
@@ -42,6 +53,7 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
                 text: single.text,
                 malformed_escape: single.malformed_escape,
                 stripped_control: single.stripped_control,
+                is_complete: final_complete,
             }],
             had_ansi: single.had_ansi,
             malformed_escape: single.malformed_escape,
@@ -57,7 +69,9 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
     let mut anchor_count = 0usize;
     let mut non_noise_count = 0usize;
     let mut last_non_empty: Option<(CleanSegment, bool)> = None;
-    for part in trimmed_cr.split('\r') {
+    let mut parts = trimmed_cr.split('\r').peekable();
+    while let Some(part) = parts.next() {
+        let is_complete = final_complete || parts.peek().is_some();
         if part.is_empty() {
             continue;
         }
@@ -72,9 +86,11 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
             text: cleaned.text,
             malformed_escape: cleaned.malformed_escape,
             stripped_control: cleaned.stripped_control,
+            is_complete,
         };
-        let is_anchor = classify_anchor(&seg.text).is_some();
-        let ignorable_noise = !is_anchor
+        let is_anchor = classify_anchor_bounded(&seg.text, is_complete).is_some();
+        let ignorable_noise = is_complete
+            && !is_anchor
             && !seg.stripped_control
             && !seg.malformed_escape
             && is_noise_line(&seg.text);
@@ -106,6 +122,7 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
             text: String::new(),
             malformed_escape: false,
             stripped_control: false,
+            is_complete: final_complete,
         });
     }
     CleanLines {
@@ -340,6 +357,7 @@ pub(crate) fn clean_line(raw: &str) -> CleanLine {
         text: String::new(),
         malformed_escape: false,
         stripped_control: false,
+        is_complete: true,
     });
     CleanLine {
         text: seg.text,

@@ -5,8 +5,8 @@
 //! two-part anchors survive arbitrary offsets and padding without synthetic fabrication.
 
 use super::{
-    ansi::clean_single_segment,
-    detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match},
+    ansi::strip_gha_timestamp,
+    detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match_bounded},
     envelope::truncate_utf8,
     overflow_stream::{EscFilter, GhaExitMatcher},
     two_part::{TwoPartTracker, harvest_two_part_truncated, seg_prefix_is_warning},
@@ -53,13 +53,16 @@ pub(crate) struct OverflowTracker {
 impl OverflowTracker {
     /// Initialize overflow state from the 16 KiB `line_buf`, seeding streaming matchers
     /// across the entire active CR segment and retaining the boundary overlap in `seg_tail`.
-    pub(crate) fn start_from_line_buf(&mut self, line_buf: &[u8]) {
+    /// Returns the number of trailing raw bytes belonging to an unfinished escape or UTF-8
+    /// sequence at the 16 KiB cut.
+    pub(crate) fn start_from_line_buf(&mut self, line_buf: &[u8]) -> usize {
         self.reset_all();
         let active_seg = match line_buf.iter().rposition(|&b| b == b'\r') {
             Some(pos) => &line_buf[pos + 1..],
             None => line_buf,
         };
         self.feed_stream_bytes(active_seg, false);
+        let pending_tail = self.esc.pending_tail_bytes();
         self.drain_clean_tail(OVERFLOW_BOUNDARY_OVERLAP);
         if active_seg.len() > OVERFLOW_BOUNDARY_OVERLAP {
             let overlap = active_seg.len() - OVERFLOW_BOUNDARY_OVERLAP;
@@ -69,6 +72,7 @@ impl OverflowTracker {
             self.seg_tail.extend_from_slice(active_seg);
             self.seg_truncated = false;
         }
+        pending_tail
     }
 
     /// Stream additional overflow bytes for the current line, harvesting at every `\r`
@@ -231,15 +235,9 @@ impl OverflowTracker {
         self.malformed_escape |= self.esc.malformed_escape;
         self.stripped_control |= self.esc.stripped_control;
 
-        if self.seg_tail.is_empty() {
+        if self.seg_clean_tail.is_empty() {
             return;
         }
-        let tail_lossy = String::from_utf8_lossy(&self.seg_tail);
-        let tail_clean = clean_single_segment(&tail_lossy);
-        self.had_ansi |= tail_clean.had_ansi;
-        self.malformed_escape |= tail_clean.malformed_escape;
-        self.stripped_control |= tail_clean.stripped_control;
-
         if self.seg_truncated {
             for anchor in harvest_two_part_truncated(
                 &self.seg_prefix,
@@ -252,9 +250,20 @@ impl OverflowTracker {
                 record_overflow_anchor(&mut self.anchors, anchor);
             }
         }
-
+        if seg_prefix_is_warning(&self.seg_prefix) {
+            return;
+        }
+        let harvest_text = if self.seg_clean_tail_start == 0 {
+            let no_bom = self
+                .seg_clean_tail
+                .strip_prefix('\u{feff}')
+                .unwrap_or(&self.seg_clean_tail);
+            strip_gha_timestamp(no_bom)
+        } else {
+            self.seg_clean_tail.as_str()
+        };
         let harvested =
-            harvest_overflow_segment(&tail_clean.text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES);
+            harvest_overflow_segment(harvest_text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES);
         if !self.seg_truncated {
             for anchor in &harvested {
                 self.two_part.clear_count_matches_for_kind(anchor.kind);
@@ -350,17 +359,22 @@ pub(crate) fn harvest_overflow_segment(
     max_len: usize,
 ) -> Vec<HarvestedAnchor> {
     let mut out = Vec::new();
-    let t = cleaned_seg.trim();
-    if t.is_empty() {
+    let t_open = cleaned_seg.trim_start();
+    if t_open.trim_end().is_empty() {
         return out;
     }
+    let t = if is_segment_end {
+        t_open.trim_end()
+    } else {
+        t_open
+    };
     let mut offset = 0usize;
     for _ in 0..16 {
         if offset >= t.len() {
             break;
         }
         let slice = &t[offset..];
-        let Some(matched) = classify_anchor_match(slice) else {
+        let Some(matched) = classify_anchor_match_bounded(slice, is_segment_end) else {
             harvest_embedded_starts(slice, is_segment_end, max_len, &mut out);
             break;
         };
@@ -371,7 +385,8 @@ pub(crate) fn harvest_overflow_segment(
             kind: matched.kind,
             text: extract_anchor_snippet(slice, &matched, max_len),
         });
-        let advance = matched.span.end.max(1);
+        let lead = slice.len() - slice.trim_start().len();
+        let advance = (lead + matched.span.end).max(1);
         offset = next_char_boundary(t, offset.saturating_add(advance));
     }
     out
@@ -390,7 +405,7 @@ fn harvest_embedded_starts(
         };
         let abs = offset + rel;
         let cand = &text[abs..];
-        if let Some(matched) = classify_anchor_match(cand) {
+        if let Some(matched) = classify_anchor_match_bounded(cand, is_segment_end) {
             if !is_segment_end && (matched.anchor_at_end || matched.span.end >= cand.trim().len()) {
                 break;
             }
@@ -464,7 +479,7 @@ fn next_char_boundary(text: &str, mut idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ci_slice::detect::classify_anchor;
+    use crate::ci_slice::detect::{classify_anchor, classify_anchor_match};
 
     #[test]
     fn every_classifier_round_trips_through_overflow_snippet_extraction() {

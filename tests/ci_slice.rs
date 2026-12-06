@@ -2088,3 +2088,202 @@ fn ci_slice_r11_two_part_ordering_and_drained_zero_count() {
         );
     }
 }
+
+#[test]
+fn ci_slice_r12_16k_boundary_and_large_count_markers() {
+    let at_16k = |prefix: &[u8], head_tail: &[u8], overflow_tail: &[u8]| -> Vec<u8> {
+        let pad = 16_384 - prefix.len() - head_tail.len();
+        let mut buf = Vec::with_capacity(16_384 + overflow_tail.len());
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(&vec![b' '; pad]);
+        buf.extend_from_slice(head_tail);
+        buf.extend_from_slice(overflow_tail);
+        buf
+    };
+
+    // R12 P1 negatives: unfinished keywords/tokens/dots/escapes split across 16 KiB or 512B tail.
+    let mut tail_512_split = vec![b'x'; 16_384];
+    tail_512_split.extend_from_slice(b"\rSummary [1 ");
+    tail_512_split.extend_from_slice(&vec![b' '; 512 - 11 - 6]);
+    tail_512_split.extend_from_slice(b"failedx\n");
+
+    for (label, payload) in [
+        ("summary_failedx", at_16k(b"Summary [1 ", b"failed", b"x\n")),
+        (
+            "found_errorsome_5",
+            at_16k(b"Found 1 ", b"error", b"some\n"),
+        ),
+        (
+            "found_errorsome_6",
+            at_16k(b"Found 1 ", b"errors", b"ome\n"),
+        ),
+        ("test_failed_x", at_16k(b"test foo", b" ... FAILED", b"x\n")),
+        (
+            "test_failed_extra",
+            at_16k(b"test foo", b" ... FAILED", b" [extra]\n"),
+        ),
+        ("sigsegv_x", at_16k(b"run", b"SIGSEGV", b"X\n")),
+        (
+            "exit_status_bad",
+            at_16k(b"run", b"exit status: 1", b"BAD\n"),
+        ),
+        (
+            "exit_status_dot_2",
+            at_16k(b"run", b"exit status: 1.", b"2\n"),
+        ),
+        ("os_error_x", at_16k(b"run", b"os error 32", b"x\n")),
+        ("os_error_dot_5", at_16k(b"run", b"os error 32.", b"5\n")),
+        (
+            "gha_exit_bad",
+            at_16k(b"run", b"Process completed with exit code 1", b"BAD\n"),
+        ),
+        (
+            "gha_exit_dot_2",
+            at_16k(b"run", b"Process completed with exit code 1.", b"2\n"),
+        ),
+        (
+            "ansi_complete_then_x",
+            at_16k(b"Summary [1 ", b"failed\x1b[0m", b"x\n"),
+        ),
+        (
+            "ansi_split_semi_then_x",
+            at_16k(b"Summary [1 ", b"failed\x1b[;", b"0mx\n"),
+        ),
+        (
+            "c1_split_then_x",
+            at_16k(b"Summary [1 ", b"failed\xc2", b"\x85x\n"),
+        ),
+        ("split_digit_0_0", at_16k(b"Summary [", b"0", b"0 failed\n")),
+        ("split_digit_1_x", at_16k(b"Summary [", b"1", b"x failed\n")),
+        ("tail_512_failedx", tail_512_split),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{label}: {s}");
+        assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{label}: {s}");
+    }
+
+    // R12 P1 positives: genuine matches ending at or crossing byte 16384 STILL classify accurately.
+    for (label, payload, expected_kind) in [
+        (
+            "summary_failed_sp_after",
+            at_16k(b"Summary [1 ", b"failed", b" \n"),
+            "test_failure",
+        ),
+        (
+            "summary_failed_sp_before",
+            at_16k(b"Summary [1 ", b"failed ", b"x\n"),
+            "test_failure",
+        ),
+        (
+            "summary_failed_cr_after",
+            at_16k(b"Summary [1 ", b"failed", b"\rok\n"),
+            "test_failure",
+        ),
+        (
+            "summary_failed_ansi_split_eol",
+            at_16k(b"Summary [1 ", b"failed\x1b[3", b"1m\n"),
+            "test_failure",
+        ),
+        (
+            "summary_failed_utf8_split",
+            at_16k(b"Summary [1 ", b"failed\xc3", b"\xa9\n"),
+            "test_failure",
+        ),
+        (
+            "found_error_split_s",
+            at_16k(b"Found 1 ", b"error", b"s\n"),
+            "generic_error",
+        ),
+        (
+            "test_failed_ws_after",
+            at_16k(b"test foo", b" ... FAILED", b"   \n"),
+            "test_failure",
+        ),
+        (
+            "sigsegv_sp",
+            at_16k(b"run", b"SIGSEGV", b" \n"),
+            "generic_error",
+        ),
+        (
+            "exit_status_dot_sp",
+            at_16k(b"run", b"exit status: 1.", b" \n"),
+            "generic_error",
+        ),
+        (
+            "os_error_dot_sp",
+            at_16k(b"run", b"os error 32.", b" \n"),
+            "win_error",
+        ),
+        (
+            "gha_exit_dot_sp",
+            at_16k(b"run", b"Process completed with exit code 1.", b" \n"),
+            "gha_error",
+        ),
+        (
+            "split_digit_0_1",
+            at_16k(b"Summary [", b"0", b"1 failed\n"),
+            "test_failure",
+        ),
+        (
+            "split_digit_1_0",
+            at_16k(b"Summary [", b"1", b"0 failed\n"),
+            "test_failure",
+        ),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            expected_kind,
+            "{label}: {s}"
+        );
+    }
+
+    // R12 P2: >16-digit drained counts MUST emit an explicit truncation marker, never a fake shorter count.
+    let mut clipped_summary = vec![b'x'; 16_384];
+    clipped_summary.extend_from_slice(b"\rSummary [");
+    clipped_summary.extend_from_slice(&vec![b' '; 6_000]);
+    clipped_summary.extend_from_slice(b"123456789012345678901234567890 failed\n");
+    let out_cs = run_stdin(&["ci-slice", "--format", "ir"], &clipped_summary);
+    let scs = String::from_utf8(out_cs.stdout).unwrap();
+    assert_eq!(jq_eval(&scs, ".outcome"), "failure", "{scs}");
+    assert_eq!(jq_eval(&scs, ".anchors[0].kind"), "test_failure", "{scs}");
+    let anchor_text = jq_eval(&scs, ".anchors[0].text");
+    assert!(
+        anchor_text.contains("1234567890123456... failed (digits clipped)"),
+        "anchor_text={anchor_text:?}"
+    );
+    assert!(
+        !anchor_text.contains("1234567890123456 failed"),
+        "must not assert truncated shorter count: {anchor_text:?}"
+    );
+
+    let mut exact_16 = vec![b'x'; 16_384];
+    exact_16.extend_from_slice(b"\rSummary [");
+    exact_16.extend_from_slice(&vec![b' '; 6_000]);
+    exact_16.extend_from_slice(b"1234567890123456 failed\n");
+    let out_e16 = run_stdin(&["ci-slice", "--format", "ir"], &exact_16);
+    let se16 = String::from_utf8(out_e16.stdout).unwrap();
+    assert_eq!(jq_eval(&se16, ".outcome"), "failure", "{se16}");
+    let e16_text = jq_eval(&se16, ".anchors[0].text");
+    assert!(
+        e16_text.contains("1234567890123456 failed") && !e16_text.contains("digits clipped"),
+        "exact 16-digit count should not be marked clipped: {e16_text:?}"
+    );
+
+    let mut clipped_found = vec![b'x'; 16_384];
+    clipped_found.extend_from_slice(b"\rFound ");
+    clipped_found.extend_from_slice(&vec![b' '; 6_000]);
+    clipped_found.extend_from_slice(b"123456789012345678901234567890 errors\n");
+    let out_cf = run_stdin(&["ci-slice", "--format", "ir"], &clipped_found);
+    let scf = String::from_utf8(out_cf.stdout).unwrap();
+    assert_eq!(jq_eval(&scf, ".outcome"), "failure", "{scf}");
+    assert_eq!(jq_eval(&scf, ".anchors[0].kind"), "generic_error", "{scf}");
+    let cf_text = jq_eval(&scf, ".anchors[0].text");
+    assert!(
+        cf_text.contains("1234567890123456... errors (digits clipped)"),
+        "cf_text={cf_text:?}"
+    );
+}

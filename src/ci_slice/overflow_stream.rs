@@ -23,6 +23,7 @@ enum EscState {
 #[derive(Default)]
 pub(crate) struct EscFilter {
     state: EscState,
+    esc_bytes: usize,
     utf8_buf: [u8; 4],
     utf8_len: u8,
     utf8_exp: u8,
@@ -34,8 +35,18 @@ pub(crate) struct EscFilter {
 impl EscFilter {
     pub(crate) fn reset_segment(&mut self) {
         self.state = EscState::Normal;
+        self.esc_bytes = 0;
         self.utf8_len = 0;
         self.utf8_exp = 0;
+    }
+
+    /// Number of trailing raw bytes belonging to an unfinished escape or UTF-8 sequence.
+    pub(crate) fn pending_tail_bytes(&self) -> usize {
+        if self.esc_bytes > 0 {
+            self.esc_bytes
+        } else {
+            self.utf8_len as usize
+        }
     }
 
     pub(crate) fn finish_segment(&mut self, mut on_char: impl FnMut(char)) {
@@ -43,6 +54,7 @@ impl EscFilter {
         if !matches!(self.state, EscState::Normal) {
             self.malformed_escape = true;
             self.state = EscState::Normal;
+            self.esc_bytes = 0;
         }
     }
 
@@ -109,6 +121,7 @@ impl EscFilter {
                         self.flush_incomplete_utf8(&mut on_char);
                         self.had_ansi = true;
                         self.state = EscState::Esc;
+                        self.esc_bytes = 1;
                     } else if (b < 0x20 && b != b'\t') || b == 0x7f {
                         self.flush_incomplete_utf8(&mut on_char);
                         self.stripped_control = true;
@@ -119,17 +132,28 @@ impl EscFilter {
                 }
                 EscState::Esc => {
                     self.state = match b {
-                        b'[' => EscState::Csi(0),
-                        b']' => EscState::Osc(0, false),
-                        b'(' | b')' => EscState::Charset,
+                        b'[' => {
+                            self.esc_bytes += 1;
+                            EscState::Csi(0)
+                        }
+                        b']' => {
+                            self.esc_bytes += 1;
+                            EscState::Osc(0, false)
+                        }
+                        b'(' | b')' => {
+                            self.esc_bytes += 1;
+                            EscState::Charset
+                        }
                         c if (0x40..=0x5f).contains(&c)
                             || matches!(c, b'=' | b'>' | b'7' | b'8') =>
                         {
+                            self.esc_bytes = 0;
                             EscState::Normal
                         }
                         _ => {
                             self.malformed_escape = true;
                             self.state = EscState::Normal;
+                            self.esc_bytes = 0;
                             continue;
                         }
                     };
@@ -138,39 +162,47 @@ impl EscFilter {
                 EscState::Csi(len) => {
                     if is_csi_final(b) {
                         self.state = EscState::Normal;
+                        self.esc_bytes = 0;
                         return;
                     }
                     if (0x20..=0x3f).contains(&b) && len < 62 {
                         self.state = EscState::Csi(len + 1);
+                        self.esc_bytes += 1;
                         return;
                     }
                     self.malformed_escape = true;
                     self.state = EscState::Normal;
+                    self.esc_bytes = 0;
                 }
                 EscState::Osc(len, prev_c2) => {
                     if b == 0x07 {
                         self.state = EscState::Normal;
+                        self.esc_bytes = 0;
                         return;
                     }
                     if b == 0x1b {
                         self.state = EscState::OscEsc;
+                        self.esc_bytes += 1;
                         return;
                     }
                     let is_c1 = prev_c2 && (0x80..=0x9f).contains(&b);
                     if b < 0x20 || b == 0x7f || is_c1 || len >= 510 {
                         self.malformed_escape = true;
                         self.state = EscState::Normal;
+                        self.esc_bytes = 0;
                         if is_c1 {
                             self.stripped_control = true;
                             return;
                         }
                     } else {
                         self.state = EscState::Osc(len + 1, b == 0xC2);
+                        self.esc_bytes += 1;
                         return;
                     }
                 }
                 EscState::OscEsc => {
                     self.state = EscState::Normal;
+                    self.esc_bytes = 0;
                     if b == b'\\' {
                         return;
                     }
@@ -178,6 +210,7 @@ impl EscFilter {
                 }
                 EscState::Charset => {
                     self.state = EscState::Normal;
+                    self.esc_bytes = 0;
                     if (0x20..=0x7e).contains(&b) {
                         return;
                     }

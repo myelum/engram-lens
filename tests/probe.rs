@@ -582,3 +582,37 @@ fn http_probe_fails_closed_on_unreadable_engram_symlink_pwd_and_non_utf8_env() {
         "curl must never be invoked on fail-closed cases"
     );
 }
+
+#[test]
+fn http_probe_fails_closed_on_indeterminate_pwd_cross_platform() {
+    let root = tempfile::tempdir().unwrap();
+    let open = root.path().join("open");
+    let regular_file = root.path().join("plain-file");
+    let missing = root.path().join("missing-pwd-dir");
+    fs::create_dir_all(open.join(".git")).unwrap();
+    fs::write(&regular_file, "x").unwrap();
+
+    for bad_pwd in [
+        std::ffi::OsString::from("relative/pwd"),
+        missing.as_os_str().to_os_string(),
+        regular_file.as_os_str().to_os_string(),
+    ] {
+        let indet_out = engram_lens()
+            .current_dir(&open)
+            .env("PWD", &bad_pwd)
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .args(["http-probe", "not-a-valid-url"])
+            .output()
+            .unwrap();
+        assert_eq!(indet_out.status.code(), Some(2), "bad_pwd={bad_pwd:?}");
+        assert!(indet_out.stdout.is_empty());
+        let indet_err = String::from_utf8_lossy(&indet_out.stderr);
+        assert!(
+            indet_err.contains("fail-closed")
+                && indet_err.contains("PWD")
+                && !indet_err.contains("invalid absolute URL"),
+            "bad_pwd={bad_pwd:?} must fail closed before URL parsing: {indet_err}"
+        );
+    }
+}

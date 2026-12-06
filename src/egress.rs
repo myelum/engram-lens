@@ -70,10 +70,12 @@ where
     if let Some(reason) = check_no_egress_sentinel(&cwd).offline_reason() {
         return Err(reason);
     }
-    #[cfg(unix)]
     if let Some(pwd_os) = env_lookup("PWD")
         && !pwd_os.is_empty()
     {
+        if pwd_os.to_str().is_none() {
+            return Err("offline mode (fail-closed): PWD is not valid UTF-8".to_owned());
+        }
         let pwd = PathBuf::from(pwd_os);
         if !pwd.is_absolute() {
             return Err(format!(
@@ -291,16 +293,14 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
 enum DirCompare {
     Same,
     Different,
     Indeterminate(String),
 }
 
-#[cfg(unix)]
 fn compare_directories(pwd: &Path, cwd: &Path) -> DirCompare {
-    use std::os::unix::fs::MetadataExt;
     let mp = match fs::metadata(pwd) {
         Ok(m) => m,
         Err(err) => return DirCompare::Indeterminate(format!("metadata failed: {err}")),
@@ -323,7 +323,50 @@ fn compare_directories(pwd: &Path, cwd: &Path) -> DirCompare {
             cwd.display()
         ));
     }
+    compare_verified_dirs(pwd, &mp, cwd, &mc)
+}
+
+#[cfg(unix)]
+fn compare_verified_dirs(
+    _pwd: &Path,
+    mp: &fs::Metadata,
+    _cwd: &Path,
+    mc: &fs::Metadata,
+) -> DirCompare {
+    use std::os::unix::fs::MetadataExt;
     if mp.dev() == mc.dev() && mp.ino() == mc.ino() {
+        DirCompare::Same
+    } else {
+        DirCompare::Different
+    }
+}
+
+#[cfg(not(unix))]
+fn compare_verified_dirs(
+    pwd: &Path,
+    _mp: &fs::Metadata,
+    cwd: &Path,
+    _mc: &fs::Metadata,
+) -> DirCompare {
+    compare_by_canonicalize(pwd, cwd)
+}
+
+#[cfg(any(not(unix), test))]
+fn compare_by_canonicalize(pwd: &Path, cwd: &Path) -> DirCompare {
+    let cp = match fs::canonicalize(pwd) {
+        Ok(p) => p,
+        Err(err) => return DirCompare::Indeterminate(format!("canonicalize failed: {err}")),
+    };
+    let cc = match fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(err) => {
+            return DirCompare::Indeterminate(format!(
+                "canonicalize failed for current_dir {}: {err}",
+                cwd.display()
+            ));
+        }
+    };
+    if cp == cc {
         DirCompare::Same
     } else {
         DirCompare::Different
@@ -504,10 +547,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pwd_validation_and_canonicalize_compare_fail_closed_cross_platform() {
+        let tmp = TempDir::new().expect("tempdir");
+        let open = tmp.path().join("open");
+        let other_open = tmp.path().join("other-open");
+        let protected = tmp.path().join("protected");
+        let regular_file = tmp.path().join("plain-file");
+        fs::create_dir_all(open.join(".git")).expect("open .git");
+        fs::create_dir_all(other_open.join(".git")).expect("other .git");
+        fs::create_dir_all(protected.join(".git")).expect("prot .git");
+        fs::create_dir_all(protected.join(".engram")).expect("prot .engram");
+        fs::write(protected.join(".engram/no-egress"), "").expect("sentinel");
+        fs::write(&regular_file, "x").expect("regular file");
+
+        // Empty PWD and stale PWD pointing elsewhere do not falsely block.
+        assert!(
+            check_egress_allowed_with(
+                |name| (name == "PWD").then(|| OsString::from("")),
+                Ok(other_open.clone()),
+            )
+            .is_ok()
+        );
+        assert!(
+            check_egress_allowed_with(
+                |name| (name == "PWD").then(|| protected.as_os_str().to_os_string()),
+                Ok(other_open.clone()),
+            )
+            .is_ok()
+        );
+
+        // Relative, nonexistent, and regular-file PWD fail closed on ALL targets.
+        let missing = tmp.path().join("does-not-exist-pwd");
+        for bad_pwd in [
+            OsString::from("relative/pwd"),
+            missing.as_os_str().to_os_string(),
+            regular_file.as_os_str().to_os_string(),
+        ] {
+            let err = check_egress_allowed_with(
+                |name| (name == "PWD").then(|| bad_pwd.clone()),
+                Ok(other_open.clone()),
+            )
+            .expect_err("indeterminate PWD must fail closed");
+            assert!(
+                err.contains("fail-closed") && err.contains("PWD"),
+                "bad_pwd={bad_pwd:?}: {err}"
+            );
+        }
+
+        // Canonicalize comparison path (used on non-Unix/Windows) matches Same/Different/Indeterminate.
+        assert_eq!(compare_by_canonicalize(&open, &open), DirCompare::Same);
+        assert_eq!(
+            compare_by_canonicalize(&open, &other_open),
+            DirCompare::Different
+        );
+        assert!(matches!(
+            compare_by_canonicalize(&missing, &open),
+            DirCompare::Indeterminate(_)
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn pwd_symlink_blocks_only_when_matching_current_dir() {
-        use std::os::unix::fs::symlink;
+    fn pwd_symlink_and_non_utf8_fail_closed() {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
 
         let tmp = TempDir::new().expect("tempdir");
         let open = tmp.path().join("open");
@@ -522,6 +625,9 @@ mod tests {
         let link_out = protected.join("link-open");
         symlink(&open, &link_out).expect("symlink");
 
+        // Canonicalize comparison also sees symlinked PWD == CWD.
+        assert_eq!(compare_by_canonicalize(&link_out, &open), DirCompare::Same);
+
         // Active PWD through protected symlink to `open` MUST block.
         let blocked = check_egress_allowed_with(
             |name| (name == "PWD").then(|| link_out.as_os_str().to_os_string()),
@@ -530,42 +636,24 @@ mod tests {
         .expect_err("PWD via protected symlink must block");
         assert!(blocked.contains("no-egress"), "{blocked}");
 
-        // Stale PWD pointing elsewhere while CWD is `other_open` MUST NOT falsely block.
-        assert!(
-            check_egress_allowed_with(
-                |name| (name == "PWD").then(|| protected.as_os_str().to_os_string()),
-                Ok(other_open.clone()),
-            )
-            .is_ok()
-        );
-
-        // Empty PWD is ignored when CWD is clear.
-        assert!(
-            check_egress_allowed_with(
-                |name| (name == "PWD").then(|| OsString::from("")),
-                Ok(other_open.clone()),
-            )
-            .is_ok()
-        );
-
-        // Nonexistent, relative, non-directory, or symlink-loop PWD MUST fail closed.
-        let regular_file = tmp.path().join("plain-file");
-        fs::write(&regular_file, "x").expect("regular file");
+        // Non-UTF-8 and symlink-loop PWD MUST fail closed.
         let loop_a = tmp.path().join("pwd-loop-a");
         let loop_b = tmp.path().join("pwd-loop-b");
         symlink(&loop_b, &loop_a).expect("loop a");
         symlink(&loop_a, &loop_b).expect("loop b");
+        assert!(matches!(
+            compare_by_canonicalize(&loop_a, &open),
+            DirCompare::Indeterminate(_)
+        ));
         for bad_pwd in [
-            OsString::from("/nonexistent/indeterminate-path"),
-            OsString::from("relative/pwd"),
-            regular_file.as_os_str().to_os_string(),
+            OsString::from_vec(vec![0xff]),
             loop_a.as_os_str().to_os_string(),
         ] {
             let err = check_egress_allowed_with(
                 |name| (name == "PWD").then(|| bad_pwd.clone()),
                 Ok(other_open.clone()),
             )
-            .expect_err("indeterminate PWD must fail closed");
+            .expect_err("non-UTF-8 or loop PWD must fail closed");
             assert!(
                 err.contains("fail-closed") && err.contains("PWD"),
                 "bad_pwd={bad_pwd:?}: {err}"

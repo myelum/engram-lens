@@ -36,6 +36,7 @@ pub(crate) enum CargoFinal {
         has_failure: bool,
         fallback_failure: FailureHints,
         rendered_truncated: bool,
+        field_clipped: bool,
     },
 }
 
@@ -70,6 +71,7 @@ pub(crate) struct CargoJsonTracker {
     primary_error: Option<PrimaryError>,
     rendered_lines: Vec<String>,
     rendered_truncated: bool,
+    field_clipped: bool,
 }
 
 impl CargoJsonTracker {
@@ -179,9 +181,10 @@ impl CargoJsonTracker {
                 if l == "ice" {
                     self.saw_ice = true;
                 }
-                let (hints, lines, raw_msg, summary_text, truncated) =
+                let (hints, lines, raw_msg, summary_text, truncated, field_clipped) =
                     extract_compiler_message(msg, l);
                 self.rendered_truncated |= truncated;
+                self.field_clipped |= field_clipped;
                 let is_summary_only = hints.primary_file.is_none()
                     && hints.error_code.is_none()
                     && (raw_msg.starts_with("aborting due to")
@@ -227,7 +230,12 @@ impl CargoJsonTracker {
         }
     }
 
-    pub(crate) fn finalize(self, input_truncated: bool, malformed_escape: bool) -> CargoFinal {
+    pub(crate) fn finalize(
+        self,
+        input_truncated: bool,
+        malformed_escape: bool,
+        cr_segments_clipped: bool,
+    ) -> CargoFinal {
         if !self.saw_cargo_json {
             return CargoFinal::NotCargo;
         }
@@ -239,6 +247,8 @@ impl CargoJsonTracker {
             && !self.saw_unknown_or_malformed
             && !self.saw_plain_text
             && !self.rendered_truncated
+            && !self.field_clipped
+            && !cr_segments_clipped
             && !input_truncated
             && !malformed_escape;
         if clean_eligible {
@@ -254,6 +264,8 @@ impl CargoJsonTracker {
                 && !self.saw_unknown_or_malformed
                 && !self.saw_plain_text
                 && !self.rendered_truncated
+                && !self.field_clipped
+                && !cr_segments_clipped
                 && !input_truncated
                 && !malformed_escape;
             if short_circuit {
@@ -283,12 +295,14 @@ impl CargoJsonTracker {
                     has_failure: true,
                     fallback_failure: primary.failure,
                     rendered_truncated: true,
+                    field_clipped: self.field_clipped,
                 };
             }
             return CargoFinal::Unresolved {
                 has_failure: true,
                 fallback_failure: primary.failure,
                 rendered_truncated: self.rendered_truncated,
+                field_clipped: self.field_clipped,
             };
         }
         let has_failure = self.ever_failed_build || self.error_count > 0 || self.saw_failure_note;
@@ -296,6 +310,7 @@ impl CargoJsonTracker {
             has_failure,
             fallback_failure: FailureHints::default(),
             rendered_truncated: self.rendered_truncated,
+            field_clipped: self.field_clipped,
         }
     }
 }
@@ -327,9 +342,10 @@ fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool) {
     if let Some(rendered) = msg.get("rendered").and_then(JsonValue::as_str) {
         let mut lines = rendered.lines();
         for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
-            let cleaned = clean_line(rline).text;
-            if !cleaned.trim().is_empty() {
-                out.push(cleaned);
+            let cleaned = clean_line(rline);
+            truncated |= cleaned.cr_segments_clipped;
+            if !cleaned.text.trim().is_empty() {
+                out.push(cleaned.text);
             }
         }
         if lines.next().is_some() {
@@ -341,9 +357,10 @@ fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool) {
     {
         let mut lines = raw.lines();
         for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
-            let cleaned = clean_line(rline).text;
-            if !cleaned.trim().is_empty() {
-                out.push(cleaned);
+            let cleaned = clean_line(rline);
+            truncated |= cleaned.cr_segments_clipped;
+            if !cleaned.text.trim().is_empty() {
+                out.push(cleaned.text);
             }
         }
         if lines.next().is_some() {
@@ -356,14 +373,19 @@ fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool) {
 fn extract_compiler_message(
     msg: &HashMap<String, JsonValue>,
     level: &str,
-) -> (FailureHints, Vec<String>, String, String, bool) {
+) -> (FailureHints, Vec<String>, String, String, bool, bool) {
+    let mut field_clipped = false;
     let mut error_code = msg
         .get("code")
         .and_then(JsonValue::as_object)
         .and_then(|c| c.get("code"))
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| cap_field(s.to_owned()));
+        .map(|s| {
+            let (val, clipped) = cap_field(s.to_owned());
+            field_clipped |= clipped;
+            val
+        });
     if error_code.is_none() && level == "ice" {
         error_code = Some("ICE".to_owned());
     }
@@ -378,7 +400,11 @@ fn extract_compiler_message(
         .and_then(|s| s.get("file_name"))
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| cap_field(s.replace('\\', "/")));
+        .map(|s| {
+            let (val, clipped) = cap_field(s.replace('\\', "/"));
+            field_clipped |= clipped;
+            val
+        });
     let line_number = primary_span
         .and_then(|s| s.get("line_start"))
         .and_then(JsonValue::as_u64)
@@ -409,6 +435,7 @@ fn extract_compiler_message(
         raw_msg,
         summary_text,
         truncated,
+        field_clipped,
     )
 }
 

@@ -14,6 +14,7 @@ mod hints;
 mod io_stream;
 mod json_parse;
 mod noise;
+mod overflow;
 mod scanner;
 mod sha256;
 
@@ -144,6 +145,8 @@ pub(crate) struct ScanOutput {
     pub stream_capped: bool,
     pub line_capped: bool,
     pub retained_line_clipped: bool,
+    pub cr_segments_clipped: bool,
+    pub plain_field_clipped: bool,
     pub ansi_stripped: bool,
     pub malformed_escape: bool,
     pub completed_clean: bool,
@@ -210,6 +213,7 @@ fn assemble_result(
     max_bytes: usize,
 ) -> (SliceResult, Vec<RetainedLine>) {
     let input_truncated = scan.stream_capped || scan.line_capped;
+    let mut cargo_field_clipped = false;
     let (mut stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
         match scan.cargo_final {
             CargoFinal::ResolvedClean => no_failure(true, Outcome::Clean, Vec::new(), false),
@@ -252,7 +256,9 @@ fn assemble_result(
                 has_failure,
                 fallback_failure,
                 rendered_truncated,
+                field_clipped,
             } => {
+                cargo_field_clipped = field_clipped;
                 let (lines, overflowed) = merge_mixed_lines(
                     scan.retained.0,
                     scan.unknown_tail,
@@ -267,7 +273,10 @@ fn assemble_result(
                 (false, outcome, hints, scan.anchors, lines, overflowed)
             }
             CargoFinal::NotCargo => {
-                let clean_ok = !input_truncated && !scan.malformed_escape;
+                let clean_ok = !input_truncated
+                    && !scan.malformed_escape
+                    && !scan.cr_segments_clipped
+                    && !scan.plain_field_clipped;
                 if scan.non_ws_lines == 0 && clean_ok {
                     no_failure(true, Outcome::Empty, Vec::new(), false)
                 } else if !scan.anchors.is_empty() {
@@ -289,8 +298,11 @@ fn assemble_result(
             }
         };
 
+    let any_field_clipped = scan.plain_field_clipped || cargo_field_clipped;
     let (window, win_trunc) = build_window(&window_lines, max_lines, max_bytes);
-    if stage0_resolved && outcome == Outcome::Failure && (extra_trunc || win_trunc) {
+    if stage0_resolved
+        && (extra_trunc || win_trunc || scan.cr_segments_clipped || any_field_clipped)
+    {
         stage0_resolved = false;
     }
     let kept_lines = if window.is_empty() {
@@ -318,8 +330,11 @@ fn assemble_result(
     if scan.line_capped {
         stats.add_reason("line");
     }
-    if extra_trunc || win_trunc {
+    if extra_trunc || win_trunc || scan.cr_segments_clipped {
         stats.add_reason("window");
+    }
+    if any_field_clipped {
+        stats.add_reason("field");
     }
     let result = SliceResult {
         stage0_resolved,

@@ -107,12 +107,15 @@ fn is_nextest_starting(t: &str) -> bool {
     ) else {
         return false;
     };
-    if parse_ascii_u64(n).is_none()
-        || !matches!(tw, "test" | "tests")
-        || across != "across"
-        || parse_ascii_u64(m).is_none()
-        || !matches!(bw, "binary" | "binaries")
-    {
+    let Some(n_val) = parse_ascii_u64(n) else {
+        return false;
+    };
+    let Some(m_val) = parse_ascii_u64(m) else {
+        return false;
+    };
+    let expected_tw = if n_val == 1 { "test" } else { "tests" };
+    let expected_bw = if m_val == 1 { "binary" } else { "binaries" };
+    if tw != expected_tw || across != "across" || bw != expected_bw {
         return false;
     }
     let tail = rest.split_once(bw).map_or("", |(_, after)| after.trim());
@@ -254,14 +257,11 @@ fn is_libtest_running(t: &str) -> bool {
         return false;
     };
     let mut toks = rest.split_whitespace();
-    matches!(
-        (
-            toks.next().and_then(parse_ascii_u64),
-            toks.next(),
-            toks.next()
-        ),
-        (Some(_), Some("test" | "tests"), None)
-    )
+    let Some(n) = toks.next().and_then(parse_ascii_u64) else {
+        return false;
+    };
+    let expected = if n == 1 { "test" } else { "tests" };
+    (toks.next(), toks.next()) == (Some(expected), None)
 }
 
 fn is_libtest_pass_line(t: &str) -> bool {
@@ -376,19 +376,49 @@ fn is_valid_paren_path(tail: &str) -> bool {
     let Some(inner) = strip_parens(tail) else {
         return false;
     };
-    if inner.is_empty() || inner.contains('(') || inner.contains(')') {
+    if inner.is_empty()
+        || inner.contains(char::is_whitespace)
+        || !inner.bytes().all(is_valid_paren_path_byte)
+    {
         return false;
     }
-    const PREFIXES: &[&str] = &[
-        "/", "./", "../", "~/", "\\\\", "https://", "http://", "file://", "git+",
-    ];
+    if let Some(rest) = inner
+        .strip_prefix("https://")
+        .or_else(|| inner.strip_prefix("http://"))
+        .or_else(|| inner.strip_prefix("file://"))
+        .or_else(|| inner.strip_prefix("git+"))
+    {
+        return !rest.is_empty();
+    }
     let win_drive = inner.len() >= 3
         && inner.as_bytes()[0].is_ascii_alphabetic()
         && inner.as_bytes()[1] == b':'
         && matches!(inner.as_bytes()[2], b'/' | b'\\');
-    PREFIXES.iter().any(|p| inner.starts_with(p))
-        || win_drive
-        || (!inner.contains(char::is_whitespace) && (inner.contains('/') || inner.contains('\\')))
+    if win_drive {
+        return inner.len() > 3;
+    }
+    const PREFIXES: &[&str] = &["/", "./", "../", "~/", "\\\\"];
+    PREFIXES.iter().any(|p| inner.starts_with(p)) || inner.contains('/') || inner.contains('\\')
+}
+
+fn is_valid_paren_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'/' | b'\\'
+                | b'.'
+                | b'_'
+                | b'-'
+                | b':'
+                | b'+'
+                | b'@'
+                | b'~'
+                | b'#'
+                | b'?'
+                | b'='
+                | b'&'
+                | b'%'
+        )
 }
 
 fn is_valid_download_tail(tail: &str) -> bool {

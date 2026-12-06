@@ -1,23 +1,28 @@
 //! Conservative ANSI/OSC escape stripping, CR segment preservation, and GHA timestamp trimming.
 
-use super::detect::classify_anchor;
+use super::{detect::classify_anchor, noise::is_noise_line};
 
 const MAX_CR_ANCHOR_SEGMENTS: usize = 8;
+const MAX_CR_NON_NOISE_SEGMENTS: usize = 8;
 
 pub(crate) struct CleanLine {
     pub text: String,
     pub had_ansi: bool,
     pub malformed_escape: bool,
+    pub cr_segments_clipped: bool,
 }
 
 pub(crate) struct CleanLines {
     pub segments: Vec<String>,
     pub had_ansi: bool,
     pub malformed_escape: bool,
+    pub cr_segments_clipped: bool,
 }
 
 /// Strip valid ANSI/OSC escapes, CR overwrites, control bytes, and GHA timestamps.
-/// Retains ALL anchor-bearing CR segments (up to a bounded cap) instead of overwriting them.
+/// Retains ALL anchor-bearing AND unexplained (non-noise) CR segments up to bounded caps,
+/// signaling `cr_segments_clipped` if any non-noise or anchor segment had to be omitted.
+/// Only verified benign progress/noise segments (`is_noise_line`) before a later segment are dropped.
 pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let trimmed_cr = raw.trim_end_matches('\r');
@@ -27,11 +32,14 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
             segments: vec![single.text],
             had_ansi: single.had_ansi,
             malformed_escape: single.malformed_escape,
+            cr_segments_clipped: false,
         };
     }
     let mut had_ansi = false;
     let mut malformed_escape = false;
+    let mut cr_segments_clipped = false;
     let mut anchors: Vec<String> = Vec::new();
+    let mut non_noise: Vec<String> = Vec::new();
     let mut last_non_empty: Option<String> = None;
     for part in trimmed_cr.split('\r') {
         if part.is_empty() {
@@ -40,16 +48,39 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
         let cleaned = clean_segment(part);
         had_ansi |= cleaned.had_ansi;
         malformed_escape |= cleaned.malformed_escape;
-        if classify_anchor(&cleaned.text).is_some()
-            && anchors.len() < MAX_CR_ANCHOR_SEGMENTS
-            && anchors.last().map(String::as_str) != Some(cleaned.text.as_str())
+        if cleaned.text.trim().is_empty() {
+            continue;
+        }
+        if classify_anchor(&cleaned.text).is_some() {
+            if anchors.last().map(String::as_str) != Some(cleaned.text.as_str()) {
+                if anchors.len() < MAX_CR_ANCHOR_SEGMENTS {
+                    anchors.push(cleaned.text.clone());
+                } else {
+                    cr_segments_clipped = true;
+                }
+            }
+        } else if !is_noise_line(&cleaned.text)
+            && non_noise.last().map(String::as_str) != Some(cleaned.text.as_str())
         {
-            anchors.push(cleaned.text.clone());
+            if non_noise.len() < MAX_CR_NON_NOISE_SEGMENTS {
+                non_noise.push(cleaned.text.clone());
+            } else {
+                cr_segments_clipped = true;
+            }
         }
         last_non_empty = Some(cleaned.text);
     }
     let segments = if !anchors.is_empty() {
-        anchors
+        let mut combined = non_noise;
+        combined.extend(anchors);
+        combined
+    } else if !non_noise.is_empty() {
+        if let Some(last) = last_non_empty
+            && non_noise.last().map(String::as_str) != Some(last.as_str())
+        {
+            non_noise.push(last);
+        }
+        non_noise
     } else if let Some(last) = last_non_empty {
         vec![last]
     } else {
@@ -59,6 +90,7 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
         segments,
         had_ansi,
         malformed_escape,
+        cr_segments_clipped,
     }
 }
 
@@ -70,7 +102,14 @@ pub(crate) fn clean_line(raw: &str) -> CleanLine {
         text,
         had_ansi: cleaned.had_ansi,
         malformed_escape: cleaned.malformed_escape,
+        cr_segments_clipped: cleaned.cr_segments_clipped,
     }
+}
+
+/// Clean a single segment that has already been split on `\r`.
+pub(crate) fn clean_single_segment(raw: &str) -> CleanLine {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    clean_segment(raw)
 }
 
 fn clean_segment(segment: &str) -> CleanLine {
@@ -101,6 +140,7 @@ fn clean_segment(segment: &str) -> CleanLine {
         text: no_ts.to_owned(),
         had_ansi,
         malformed_escape,
+        cr_segments_clipped: false,
     }
 }
 

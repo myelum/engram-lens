@@ -8,26 +8,37 @@ pub(crate) const MAX_HINT_FIELD_BYTES: usize = 256;
 #[derive(Default)]
 pub(crate) struct HintExtractor {
     hints: FailureHints,
+    field_clipped: bool,
 }
 
 impl HintExtractor {
     pub(crate) fn feed_line(&mut self, line: &str) {
-        if self.hints.error_code.is_none() {
-            self.hints.error_code = parse_error_code(line).map(cap_field);
+        if self.hints.error_code.is_none()
+            && let Some(code) = parse_error_code(line)
+        {
+            let (val, clipped) = cap_field(code);
+            self.field_clipped |= clipped;
+            self.hints.error_code = Some(val);
         }
         if self.hints.primary_file.is_none()
             && let Some((file, num)) = parse_file_and_line(line)
         {
-            self.hints.primary_file = Some(cap_field(file));
+            let (val, clipped) = cap_field(file);
+            self.field_clipped |= clipped;
+            self.hints.primary_file = Some(val);
             self.hints.line_number = num;
         }
-        if self.hints.failing_test.is_none() {
-            self.hints.failing_test = parse_failing_test(line).map(cap_field);
+        if self.hints.failing_test.is_none()
+            && let Some(test) = parse_failing_test(line)
+        {
+            let (val, clipped) = cap_field(test);
+            self.field_clipped |= clipped;
+            self.hints.failing_test = Some(val);
         }
     }
 
-    pub(crate) fn finish(self) -> FailureHints {
-        self.hints
+    pub(crate) fn finish(self) -> (FailureHints, bool) {
+        (self.hints, self.field_clipped)
     }
 }
 
@@ -40,9 +51,9 @@ pub(crate) fn merge_hints(primary: FailureHints, fallback: FailureHints) -> Fail
     }
 }
 
-pub(crate) fn cap_field(value: String) -> String {
-    let (capped, _) = truncate_utf8(&value, MAX_HINT_FIELD_BYTES);
-    capped.to_owned()
+pub(crate) fn cap_field(value: String) -> (String, bool) {
+    let (capped, clipped) = truncate_utf8(&value, MAX_HINT_FIELD_BYTES);
+    (capped.to_owned(), clipped)
 }
 
 fn parse_error_code(line: &str) -> Option<String> {

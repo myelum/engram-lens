@@ -1,6 +1,6 @@
-//! Warning-block tracking and unified failure anchor classification + overflow snippet extraction.
+//! Warning-block tracking and unified failure anchor classification.
 
-use super::{envelope::truncate_utf8, green::parse_ascii_u64};
+use super::green::parse_ascii_u64;
 use std::ops::Range;
 
 pub(crate) const EXCEPTIONS: &[&str] = &[
@@ -56,6 +56,20 @@ impl AnchorMatch {
     }
 }
 
+/// Strict classification of rustc/clippy warning-block continuation lines.
+/// Arbitrary `= note:` / `= help:` / `-->` / `|` text returns `None` so it is
+/// counted as unexplained and can never be masked by a subsequent green signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarningContinuation {
+    None,
+    /// Validated `--> <path>:<line>:<col>` span header.
+    Location,
+    /// Validated rustc gutter (`|`, caret/diff annotation, or numbered source line).
+    SpanGutter,
+    /// Strictly validated rustc/clippy `= note:` / `= help:` boilerplate.
+    StrictNote,
+}
+
 pub(crate) fn is_warning_start(line: &str) -> bool {
     let t = line.trim();
     t.starts_with("warning:")
@@ -64,21 +78,105 @@ pub(crate) fn is_warning_start(line: &str) -> bool {
         || t.starts_with("::warning")
 }
 
-pub(crate) fn is_warning_continuation(line: &str) -> bool {
+pub(crate) fn classify_warning_continuation(line: &str) -> WarningContinuation {
     let t = line.trim();
     if t.is_empty() {
-        return true;
+        return WarningContinuation::None;
     }
-    if t.starts_with("--> ")
-        || t.starts_with('|')
-        || t.starts_with("= note:")
-        || t.starts_with("= help:")
-        || t.starts_with("For more information about")
-    {
-        return true;
+    if let Some(rest) = t.strip_prefix("--> ") {
+        return if is_valid_diag_location(rest) {
+            WarningContinuation::Location
+        } else {
+            WarningContinuation::None
+        };
+    }
+    if let Some(after_bar) = t.strip_prefix('|') {
+        let rest = after_bar.trim_start();
+        let valid_gutter = rest.is_empty()
+            || rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b, b'^' | b'~' | b'-' | b'+' | b'_'));
+        return if valid_gutter {
+            WarningContinuation::SpanGutter
+        } else {
+            WarningContinuation::None
+        };
     }
     let digits_end = t.bytes().take_while(u8::is_ascii_digit).count();
-    digits_end > 0 && t[digits_end..].trim_start().starts_with('|')
+    if digits_end > 0 {
+        let after = t[digits_end..].trim_start();
+        if after == "|" || after.starts_with("| ") {
+            return WarningContinuation::SpanGutter;
+        }
+    }
+    if is_strict_warning_note_or_help(t) {
+        return WarningContinuation::StrictNote;
+    }
+    WarningContinuation::None
+}
+
+fn is_valid_diag_location(rest: &str) -> bool {
+    if rest.is_empty() || rest.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((before_col, col_s)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    let Some((path, line_s)) = before_col.rsplit_once(':') else {
+        return false;
+    };
+    !path.is_empty()
+        && parse_ascii_u64(line_s).is_some()
+        && parse_ascii_u64(col_s).is_some()
+        && path.bytes().all(|b| b > 0x20 && b != 0x7f)
+}
+
+fn is_strict_warning_note_or_help(t: &str) -> bool {
+    if t == "= note: the lint level is defined here" {
+        return true;
+    }
+    if let Some(inner) = t
+        .strip_prefix("= note: `#[warn(")
+        .and_then(|s| s.strip_suffix(")]` on by default"))
+    {
+        return is_valid_lint_name(inner);
+    }
+    if let Some(inner) = t
+        .strip_prefix("= note: requested on the command line with `-W ")
+        .and_then(|s| s.strip_suffix('`'))
+    {
+        return is_valid_lint_name(inner);
+    }
+    if let Some(rest) = t.strip_prefix("= note: `-W ")
+        && let Some((lint, implied)) = rest.split_once("` implied by `-W ")
+        && let Some(by_lint) = implied.strip_suffix('`')
+    {
+        return is_valid_lint_name(lint) && is_valid_lint_name(by_lint);
+    }
+    if let Some(rest) = t.strip_prefix("= note: this warning originates in the macro `")
+        && let Some((mac, tail)) = rest.split_once('`')
+    {
+        return is_valid_lint_name(mac)
+            && (tail.is_empty()
+                || tail == " (in Nightly builds, run with -Z macro-backtrace for more info)");
+    }
+    if let Some(url_tail) = t.strip_prefix(
+        "= help: for further information visit https://rust-lang.github.io/rust-clippy/",
+    ) {
+        return !url_tail.is_empty()
+            && !url_tail.contains(char::is_whitespace)
+            && url_tail.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'#')
+            });
+    }
+    false
+}
+
+fn is_valid_lint_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
 /// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.
@@ -119,166 +217,42 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
     if let Some(m) = classify_py_error(t) {
         return Some(m);
     }
-    if let Some(pos) = t.find("Process completed with exit code ")
-        && !t.ends_with("exit code 0.")
-    {
-        return Some(AnchorMatch::single(
-            "gha_error",
-            pos..pos + "Process completed with exit code ".len(),
-        ));
+    if let Some(m) = classify_gha_exit_code(t) {
+        return Some(m);
     }
     classify_generic_failure(t)
 }
 
-/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified anchor line,
-/// anchored on the exact byte span returned by `classify_anchor_match` so reclassification
-/// never loses the failure marker.
-pub(crate) fn extract_anchor_snippet(
-    cleaned: &str,
-    matched: &AnchorMatch,
-    max_len: usize,
-) -> String {
-    let t = cleaned.trim();
-    if t.len() <= max_len {
-        return t.to_owned();
+fn classify_gha_exit_code(t: &str) -> Option<AnchorMatch> {
+    const PREFIX: &str = "Process completed with exit code ";
+    let pos = t.find(PREFIX)?;
+    let prefix_end = pos + PREFIX.len();
+    let after = &t[prefix_end..];
+    let trimmed = after.trim_start();
+    if trimmed.is_empty() {
+        return None;
     }
-    if matched.anchor_at_end {
-        let suffix = &t[matched.span.start..matched.span.end];
-        let sep = "...";
-        let head_budget = max_len.saturating_sub(suffix.len() + sep.len());
-        let (head, _) = truncate_utf8(t, head_budget.min(matched.span.start));
-        return format!("{head}{sep}{suffix}");
-    }
-    if let Some(req) = matched.required_prefix.clone() {
-        let (first, second) = if req.start <= matched.span.start {
-            (req, matched.span.clone())
-        } else {
-            (matched.span.clone(), req)
-        };
-        if second.end <= first.start + max_len {
-            let (slice, _) = truncate_utf8(&t[first.start..], max_len);
-            return slice.trim().to_owned();
-        }
-        let sep = if matched.kind == "rust_panic" {
-            "...'"
-        } else {
-            " ... "
-        };
-        let first_len = first.end - first.start;
-        let second_len = second.end - second.start;
-        let tail_min = second_len.min(max_len.saturating_sub(sep.len() + first_len));
-        let head_max = max_len.saturating_sub(sep.len() + tail_min);
-        let head_budget = first_len
-            .max(64.min(max_len / 4))
-            .min(head_max)
-            .min(second.start - first.start);
-        let (head, _) = truncate_utf8(&t[first.start..], head_budget);
-        let tail_budget = max_len.saturating_sub(head.len() + sep.len());
-        let (tail, _) = truncate_utf8(&t[second.start..], tail_budget);
-        return format!("{head}{sep}{tail}");
-    }
-    let (slice, _) = truncate_utf8(&t[matched.span.start..], max_len);
-    slice.trim().to_owned()
-}
-
-/// Harvest bounded anchor snippets from a single cleaned CR-delimited overflow segment.
-/// Uses `classify_anchor_match` as the single source of truth so every classified failure
-/// preserves its exact identifying marker, and also discovers start-anchored failures
-/// embedded mid-segment after raw overflow padding.
-pub(crate) fn harvest_overflow_segment(cleaned_seg: &str, max_len: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let t = cleaned_seg.trim();
-    if t.is_empty() {
-        return out;
-    }
-    let mut offset = 0usize;
-    for _ in 0..16 {
-        if offset >= t.len() {
-            break;
-        }
-        let slice = &t[offset..];
-        let Some(matched) = classify_anchor_match(slice) else {
-            harvest_embedded_starts(slice, max_len, &mut out);
-            break;
-        };
-        out.push(extract_anchor_snippet(slice, &matched, max_len));
-        let advance = matched.span.end.max(1);
-        offset = next_char_boundary(t, offset.saturating_add(advance));
-    }
-    out
-}
-
-fn harvest_embedded_starts(text: &str, max_len: usize, out: &mut Vec<String>) {
-    let mut offset = 0usize;
-    while offset < text.len() {
-        let Some(rel) = find_embedded_start_offset(&text[offset..]) else {
-            break;
-        };
-        let abs = offset + rel;
-        let cand = &text[abs..];
-        if let Some(matched) = classify_anchor_match(cand) {
-            out.push(extract_anchor_snippet(cand, &matched, max_len));
-            let advance = matched.span.end.max(1);
-            offset = next_char_boundary(text, abs.saturating_add(advance));
-        } else {
-            offset = next_char_boundary(text, abs + 1);
-        }
-    }
-}
-
-fn find_embedded_start_offset(text: &str) -> Option<usize> {
-    const START_PREFIXES: &[&str] = &[
-        "error[",
-        "error:",
-        "##[error]",
-        "::error",
-        "FAIL [",
-        "TIMEOUT [",
-        "LEAK [",
-        "FAIL ",
-        "FAILED ",
-        "(fail) ",
-        "test result:",
-        "test ",
-        "Summary [",
-        "===",
-        "thread '",
-        "Traceback (most recent call last):",
-        "E       ",
-        "UnhandledPromiseRejection",
-        "fatal:",
-        "Diff in ",
-        "Found ",
-    ];
-    let static_min = START_PREFIXES.iter().filter_map(|p| text.find(p)).min();
-    let exc_min = EXCEPTIONS
+    let code_start = t.len() - trimmed.len();
+    let bytes = trimmed.as_bytes();
+    let sign_len = usize::from(bytes[0] == b'-');
+    let digits_len = bytes[sign_len..]
         .iter()
-        .filter_map(|e| {
-            let mut pos = 0;
-            while let Some(rel) = text[pos..].find(e) {
-                let idx = pos + rel;
-                if text[idx + e.len()..].starts_with(':') {
-                    return Some(idx);
-                }
-                pos = idx + e.len();
-            }
-            None
-        })
-        .min();
-    match (static_min, exc_min) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return None;
     }
-}
-
-fn next_char_boundary(text: &str, mut idx: usize) -> usize {
-    if idx >= text.len() {
-        return text.len();
+    let digits = &trimmed[sign_len..sign_len + digits_len];
+    if sign_len == 0 && digits.bytes().all(|b| b == b'0') {
+        return None;
     }
-    while idx < text.len() && !text.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
+    let dot_len = usize::from(bytes.get(sign_len + digits_len) == Some(&b'.'));
+    let code_len = sign_len + digits_len + dot_len;
+    Some(AnchorMatch::two_part(
+        "gha_error",
+        pos..prefix_end,
+        code_start..code_start + code_len,
+    ))
 }
 
 fn match_prefix_any(t: &str, kind: &'static str, prefixes: &[&str]) -> Option<AnchorMatch> {
@@ -488,76 +462,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_classifier_round_trips_through_overflow_snippet_extraction() {
-        let pad = "z".repeat(600);
-        let samples = vec![
-            (format!("error[E0308]: {pad} tail"), "cargo_error"),
-            (format!("error: {pad} tail"), "cargo_error"),
-            (format!("##[error]{pad} boom"), "gha_error"),
-            (format!("::error file=a.rs::{pad}"), "gha_error"),
-            (
-                format!("prefix {pad} Process completed with exit code 1."),
-                "gha_error",
-            ),
-            (format!("FAIL [ 0.1s] {pad} my_test"), "test_failure"),
-            (format!("TIMEOUT [ 1s] {pad} my_test"), "test_failure"),
-            (format!("LEAK [ 1s] {pad} my_test"), "test_failure"),
-            (format!("test my_case_{pad} ... FAILED"), "test_failure"),
-            (
-                format!("test result: {pad} 0 passed; 1 failed"),
-                "test_failure",
-            ),
-            (
-                format!("Summary [1s] {pad} 1 passed, 2 failed"),
-                "test_failure",
-            ),
-            (format!("=== {pad} 1 failed in 1s ==="), "test_failure"),
-            (
-                format!("tests/a.py::case_{pad} FAILED [100%]"),
-                "test_failure",
-            ),
-            (
-                format!("thread 'worker_{pad}' panicked at src/lib.rs:9:1: boom"),
-                "rust_panic",
-            ),
-            (format!("prefix {pad} fatal error LNK1104 bad"), "win_error"),
-            (
-                format!("prefix {pad} error LNK2019 unresolved"),
-                "win_error",
-            ),
-            (format!("prefix {pad} error C2065 undeclared"), "win_error"),
-            (format!("prefix {pad} ERROR_SHARING_VIOLATION"), "win_error"),
-            (format!("prefix {pad} os error 32"), "win_error"),
-            (format!("prefix {pad} error TS2322 bad type"), "ts_error"),
-            (format!("AssertionError: {pad} bad"), "py_error"),
-            (
-                format!("prefix {pad} undefined reference to `foo`"),
-                "generic_error",
-            ),
-            (format!("prefix {pad} ld: error: bad"), "generic_error"),
-            (
-                format!("prefix {pad} Segmentation fault (core dumped)"),
-                "generic_error",
-            ),
-            (format!("prefix {pad} SIGSEGV"), "generic_error"),
-            (format!("prefix {pad} exit status: 139"), "generic_error"),
-            (format!("Found {pad} 2 errors in src/a.ts"), "generic_error"),
-        ];
-        for (line, expected_kind) in samples {
-            let matched = classify_anchor_match(&line)
-                .unwrap_or_else(|| panic!("failed to classify {expected_kind}: {line}"));
-            assert_eq!(matched.kind, expected_kind);
-            let snippet = extract_anchor_snippet(&line, &matched, 512);
-            assert!(
-                snippet.len() <= 512,
-                "{expected_kind} snippet exceeded 512B: {}",
-                snippet.len()
-            );
-            assert_eq!(
-                classify_anchor(&snippet),
-                Some(expected_kind),
-                "reclassification lost {expected_kind}: snippet={snippet:?}"
-            );
-        }
+    fn warning_continuation_rejects_unvalidated_note_help_and_gutter_text() {
+        assert_eq!(
+            classify_warning_continuation("  --> src/read.rs:88:9"),
+            WarningContinuation::Location
+        );
+        assert_eq!(
+            classify_warning_continuation("  --> disk crashed"),
+            WarningContinuation::None
+        );
+        assert_eq!(
+            classify_warning_continuation("   |"),
+            WarningContinuation::SpanGutter
+        );
+        assert_eq!(
+            classify_warning_continuation("88 | let x = 0;"),
+            WarningContinuation::SpanGutter
+        );
+        assert_eq!(
+            classify_warning_continuation("   |     ^^^ help: prefix with `_`"),
+            WarningContinuation::SpanGutter
+        );
+        assert_eq!(
+            classify_warning_continuation("   | disk crashed"),
+            WarningContinuation::None
+        );
+        assert_eq!(
+            classify_warning_continuation("   = note: `#[warn(unused_variables)]` on by default"),
+            WarningContinuation::StrictNote
+        );
+        assert_eq!(
+            classify_warning_continuation("   = note: disk crashed"),
+            WarningContinuation::None
+        );
+        assert_eq!(
+            classify_warning_continuation("   = help: disk crashed"),
+            WarningContinuation::None
+        );
     }
 }

@@ -104,10 +104,9 @@ fn is_valid_nextest_ok(rest: &str) -> bool {
     let Some(total_run) = rt.next().and_then(parse_ascii_u64) else {
         return false;
     };
-    if !matches!(
-        (rt.next(), rt.next(), rt.next()),
-        (Some("test" | "tests"), Some("run"), None)
-    ) || clauses.contains(';')
+    let expected_noun = if total_run == 1 { "test" } else { "tests" };
+    if (rt.next(), rt.next(), rt.next()) != (Some(expected_noun), Some("run"), None)
+        || clauses.contains(';')
     {
         return false;
     }

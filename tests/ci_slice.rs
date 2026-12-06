@@ -1249,3 +1249,160 @@ fn ci_slice_r6_all_five_ci_slice_regression_cases() {
     assert_eq!(jq_eval(&s305, ".stage0_resolved"), "false");
     assert!(jq_eval(&s305, ".stats.truncation_reasons | join(\",\")").contains("window"));
 }
+
+#[test]
+fn ci_slice_r7_all_seven_ci_slice_regression_cases() {
+    // R7 P0-1: Cargo parenthesized paths reject whitespace/hidden text across Unix, URL, and Windows paths.
+    for bad_path in [
+        "Compiling foo v1.2.3 (/tmp disk crashed)\nEXIT_CODE=0\n",
+        "Compiling foo v1.2.3 (https://example.com/repo disk crashed)\nEXIT_CODE=0\n",
+        "Compiling foo v1.2.3 (C:\\work\\repo disk crashed)\nEXIT_CODE=0\n",
+        "Compiling foo v1.2.3 (./rel disk crashed)\nEXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_path.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{bad_path:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_path:?}");
+    }
+    let valid_paths = concat!(
+        "Compiling a v1.2.3 (/tmp/repo)\n",
+        "Compiling b v1.2.3 (https://github.com/org/repo#abc123)\n",
+        "Compiling c v1.2.3 (C:\\work\\repo)\n",
+        "EXIT_CODE=0\n"
+    );
+    let out_vp = run_stdin(&["ci-slice", "--format", "ir"], valid_paths.as_bytes());
+    let svp = String::from_utf8(out_vp.stdout).unwrap();
+    assert_eq!(jq_eval(&svp, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&svp, ".outcome"), "clean");
+
+    // R7 P0-2: CR normalization never silently drops unexplained non-final segments,
+    // while benign progress-bar overwrites stay clean.
+    let cr_hidden = b"disk crashed\rEXIT_CODE=0\n";
+    let out_cr = run_stdin(&["ci-slice", "--format", "ir"], cr_hidden);
+    let scr = String::from_utf8(out_cr.stdout).unwrap();
+    assert_eq!(jq_eval(&scr, ".stage0_resolved"), "false");
+    assert_ne!(jq_eval(&scr, ".outcome"), "clean");
+    assert!(jq_eval(&scr, ".window").contains("disk crashed"));
+
+    let cr_progress =
+        b"Building [==>  ] 1/5\rBuilding [====>] 5/5\rFinished dev profile [unoptimized] target(s) in 1s\n";
+    let out_cp = run_stdin(&["ci-slice", "--format", "ir"], cr_progress);
+    let scp = String::from_utf8(out_cp.stdout).unwrap();
+    assert_eq!(jq_eval(&scp, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&scp, ".outcome"), "clean");
+
+    // R7 P0-3: Warning continuations reject unvalidated `= note:`, `= help:`, `-->`, and `|` text.
+    for bad_warn in [
+        "warning: benign\n= note: disk crashed\nEXIT_CODE=0\n",
+        "warning: benign\n= help: disk crashed\nEXIT_CODE=0\n",
+        "warning: benign\n  --> disk crashed\nEXIT_CODE=0\n",
+        "warning: benign\n   | disk crashed\nEXIT_CODE=0\n",
+        "warning: benign\n1 | disk crashed\nEXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_warn.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{bad_warn:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_warn:?}");
+    }
+    let valid_clippy_warn = concat!(
+        "warning: unneeded `return` statement\n",
+        "  --> src/lib.rs:10:5\n",
+        "   |\n",
+        "10 |     return 1;\n",
+        "   |     ^^^^^^^^\n",
+        "   |\n",
+        "   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_return\n",
+        "   = note: `#[warn(clippy::needless_return)]` on by default\n",
+        "\n",
+        "warning: `demo` (lib) generated 1 warning\n",
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s\n"
+    );
+    let out_cw = run_stdin(
+        &["ci-slice", "--format", "ir"],
+        valid_clippy_warn.as_bytes(),
+    );
+    let scw = String::from_utf8(out_cw.stdout).unwrap();
+    assert_eq!(jq_eval(&scw, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&scw, ".outcome"), "clean");
+
+    // R7 P1-4: Long (>6 KiB) two-part anchor survives across overflow rolling drains.
+    let mut long_test = vec![b'x'; 16_384];
+    long_test.extend_from_slice(b"\rtest ");
+    long_test.extend_from_slice(&vec![b'x'; 6_000]);
+    long_test.extend_from_slice(b" ... FAILED\n");
+    let out_lt = run_stdin(&["ci-slice", "--format", "ir"], &long_test);
+    let slt = String::from_utf8(out_lt.stdout).unwrap();
+    assert_eq!(jq_eval(&slt, ".outcome"), "failure");
+    assert_eq!(jq_eval(&slt, ".anchors[0].kind"), "test_failure");
+    assert!(jq_eval(&slt, ".window").contains(" ... FAILED"));
+
+    // R7 P1-5: Harvested GHA exit code with 600 (and 6000) spaces preserves `gha_error` directly.
+    for space_count in [600usize, 6_000] {
+        let mut gha_pad = vec![b'x'; 16_384];
+        gha_pad.extend_from_slice(b"\rProcess completed with exit code ");
+        gha_pad.extend_from_slice(&vec![b' '; space_count]);
+        gha_pad.extend_from_slice(b"1.\n");
+        let out_gp = run_stdin(&["ci-slice", "--format", "ir"], &gha_pad);
+        let sgp = String::from_utf8(out_gp.stdout).unwrap();
+        assert_eq!(jq_eval(&sgp, ".outcome"), "failure", "spaces={space_count}");
+        assert_eq!(
+            jq_eval(&sgp, ".anchors[0].kind"),
+            "gha_error",
+            "spaces={space_count}"
+        );
+        assert!(
+            jq_eval(&sgp, ".window").contains("Process completed with exit code"),
+            "spaces={space_count} win={sgp}"
+        );
+    }
+
+    // R7 P1-6a: 304-byte `file_name` in Cargo JSON sets `truncated: true` ("field") and `stage0_resolved: false`.
+    let long_file = format!("{}/src/lib.rs", "a".repeat(293));
+    assert_eq!(long_file.len(), 304);
+    let cargo_long_file = format!(
+        "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"message\":\"bad\",\"code\":{{\"code\":\"E0308\"}},\"spans\":[{{\"file_name\":\"{long_file}\",\"line_start\":10,\"is_primary\":true}}],\"rendered\":\"error[E0308]: bad\\n\"}}}}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"
+    );
+    let out_lf = run_stdin(&["ci-slice", "--format", "ir"], cargo_long_file.as_bytes());
+    let slf = String::from_utf8(out_lf.stdout).unwrap();
+    assert_eq!(jq_eval(&slf, ".outcome"), "failure");
+    assert_eq!(jq_eval(&slf, ".stage0_resolved"), "false");
+    assert_eq!(jq_eval(&slf, ".stats.truncated"), "true");
+    assert!(jq_eval(&slf, ".stats.truncation_reasons | join(\",\")").contains("field"));
+
+    // R7 P1-6b: 9 distinct CR-joined `error: diagnostic-N` segments report `truncated: true` ("window").
+    let nine_cr = (1..=9)
+        .map(|i| format!("error: diagnostic-{i}"))
+        .collect::<Vec<_>>()
+        .join("\r")
+        + "\n";
+    let out_9 = run_stdin(&["ci-slice", "--format", "ir"], nine_cr.as_bytes());
+    let s9 = String::from_utf8(out_9.stdout).unwrap();
+    assert_eq!(jq_eval(&s9, ".outcome"), "failure");
+    assert_eq!(jq_eval(&s9, ".stage0_resolved"), "false");
+    assert_eq!(jq_eval(&s9, ".stats.truncated"), "true");
+    assert!(jq_eval(&s9, ".stats.truncation_reasons | join(\",\")").contains("window"));
+
+    // R7 P2-8: Nextest singular/plural noun matches numeric count (0, 1, 2).
+    for bad_nx in [
+        "Summary [1s] 2 test run: 2 passed\n",
+        "Summary [1s] 1 tests run: 1 passed\n",
+        "Summary [1s] 0 test run: 0 passed\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_nx.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{bad_nx:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_nx:?}");
+    }
+    for ok_nx in [
+        "Summary [1s] 0 tests run: 0 passed\n",
+        "Summary [1s] 1 test run: 1 passed\n",
+        "Summary [1s] 2 tests run: 2 passed\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], ok_nx.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "true", "{ok_nx:?}");
+        assert_eq!(jq_eval(&s, ".outcome"), "clean", "{ok_nx:?}");
+    }
+}

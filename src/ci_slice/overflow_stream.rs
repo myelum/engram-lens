@@ -4,26 +4,10 @@
 //! and matches two-part anchors (such as `Process completed with exit code <ws><code>` and
 //! `test <name> ... FAILED`) across arbitrary offsets and rolling tail drains.
 
-use super::{
-    ansi::{is_csi_final, strip_gha_timestamp},
-    detect::{find_positive_count_span, is_warning_start},
-    envelope::truncate_utf8,
-    overflow::HarvestedAnchor,
-};
+use super::ansi::is_csi_final;
 
 const GHA_PREFIX: &[u8] = b"Process completed with exit code ";
 const MAX_STORED_CODE_DIGITS: usize = 32;
-const MAX_TWO_PART_CAPTURE: usize = 48;
-
-const TWO_PART_PATTERNS: [&[u8]; 7] = [
-    b"test ",
-    b"thread '",
-    b"test result:",
-    b"Summary [",
-    b"===",
-    b"Found ",
-    b"::",
-];
 
 #[derive(Clone, Copy, Default)]
 enum EscState {
@@ -357,40 +341,7 @@ impl GhaExitMatcher {
     }
 }
 
-/// O(1)-memory streaming matcher for embedded non-GHA two-part anchor starts.
-#[derive(Default)]
-pub(crate) struct TwoPartTracker {
-    matched: [u8; 7],
-    captured: [Option<String>; 7],
-}
-
-impl TwoPartTracker {
-    pub(crate) fn reset(&mut self) {
-        self.matched = [0; 7];
-        self.captured = Default::default();
-    }
-
-    pub(crate) fn feed_char(&mut self, ch: char) {
-        for (i, pat) in TWO_PART_PATTERNS.iter().enumerate() {
-            if let Some(buf) = &mut self.captured[i] {
-                if buf.len() + ch.len_utf8() <= MAX_TWO_PART_CAPTURE {
-                    buf.push(ch);
-                }
-            } else if ch.is_ascii() {
-                let next = advance_match(pat, self.matched[i] as usize, ch as u8);
-                if next == pat.len() {
-                    self.captured[i] = Some(std::str::from_utf8(pat).unwrap_or("").to_owned());
-                } else {
-                    self.matched[i] = next as u8;
-                }
-            } else {
-                self.matched[i] = 0;
-            }
-        }
-    }
-}
-
-fn advance_match(pat: &[u8], matched: usize, b: u8) -> usize {
+pub(super) fn advance_match(pat: &[u8], matched: usize, b: u8) -> usize {
     if matched < pat.len() && pat[matched] == b {
         return matched + 1;
     }
@@ -400,85 +351,6 @@ fn advance_match(pat: &[u8], matched: usize, b: u8) -> usize {
         }
     }
     0
-}
-
-pub(crate) fn seg_prefix_is_warning(seg_prefix: &str) -> bool {
-    is_warning_start(normalize_prefix(seg_prefix))
-}
-
-pub(crate) fn harvest_two_part_truncated(
-    seg_prefix: &str,
-    two_part: &TwoPartTracker,
-    tail_text: &str,
-    is_segment_end: bool,
-    max_len: usize,
-) -> Vec<HarvestedAnchor> {
-    let mut out = Vec::new();
-    if is_warning_start(normalize_prefix(seg_prefix)) {
-        return out;
-    }
-    let tail_t = tail_text.trim();
-    if tail_t.is_empty() {
-        return out;
-    }
-    let mut push = |kind, text| out.push(HarvestedAnchor { kind, text });
-    if is_segment_end
-        && let Some(head) = two_part.captured[0].as_deref()
-        && tail_t.ends_with(" ... FAILED")
-    {
-        push(
-            "test_failure",
-            join_bounded_parts(head, "...", " ... FAILED", max_len),
-        );
-    }
-    if let Some(head) = two_part.captured[1].as_deref()
-        && let Some(pos) = tail_t.find(" panicked at ")
-    {
-        push(
-            "rust_panic",
-            join_bounded_parts(head, "...'", &tail_t[pos..], max_len),
-        );
-    }
-    for idx in [2, 3, 4] {
-        if let Some(head) = two_part.captured[idx].as_deref()
-            && let Some(span) = find_positive_count_span(tail_t, "failed")
-        {
-            push(
-                "test_failure",
-                join_bounded_parts(head, " ... ", &tail_t[span.start..], max_len),
-            );
-        }
-    }
-    if let Some(head) = two_part.captured[5].as_deref()
-        && let Some(span) = find_positive_count_span(tail_t, "error")
-    {
-        push(
-            "generic_error",
-            join_bounded_parts(head, " ... ", &tail_t[span.start..], max_len),
-        );
-    }
-    if two_part.captured[6].is_some()
-        && let Some(pos) = tail_t.find(" FAILED [")
-    {
-        push(
-            "test_failure",
-            join_bounded_parts("...::...", "", &tail_t[pos..], max_len),
-        );
-    }
-    out
-}
-
-fn normalize_prefix(raw: &str) -> &str {
-    let no_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    strip_gha_timestamp(no_bom).trim_start()
-}
-
-fn join_bounded_parts(head: &str, sep: &str, tail: &str, max_len: usize) -> String {
-    let head_budget = 96.min(max_len.saturating_sub(sep.len() + tail.len().min(64)));
-    let (h, _) = truncate_utf8(head, head_budget);
-    let tail_budget = max_len.saturating_sub(h.len() + sep.len());
-    let (t, _) = truncate_utf8(tail, tail_budget);
-    format!("{h}{sep}{t}")
 }
 
 #[cfg(test)]

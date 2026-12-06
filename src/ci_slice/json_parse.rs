@@ -51,34 +51,34 @@ impl JsonValue {
             _ => None,
         }
     }
-
-    pub(crate) fn has_disallowed_control(&self) -> bool {
-        match self {
-            Self::Str(s) => has_disallowed_control(s),
-            Self::Array(items) => items.iter().any(Self::has_disallowed_control),
-            Self::Object(map) => map
-                .iter()
-                .any(|(k, v)| has_disallowed_control(k) || v.has_disallowed_control()),
-            Self::Null | Self::Bool(_) | Self::Number(_) => false,
-        }
-    }
 }
 
-pub(crate) fn parse_json(input: &str) -> Option<JsonValue> {
+#[derive(Debug)]
+pub(crate) struct ParsedJson {
+    pub value: JsonValue,
+    pub has_disallowed_control: bool,
+}
+
+pub(crate) fn parse_json(input: &str) -> Option<ParsedJson> {
     let mut parser = Parser {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
+        has_disallowed_control: false,
     };
     let value = parser.parse_value(0)?;
     parser.skip_ws();
-    (parser.pos == parser.bytes.len()).then_some(value)
+    (parser.pos == parser.bytes.len()).then_some(ParsedJson {
+        value,
+        has_disallowed_control: parser.has_disallowed_control,
+    })
 }
 
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    has_disallowed_control: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -145,7 +145,9 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            map.insert(key, val);
+            if map.insert(key, val).is_some() {
+                return None;
+            }
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
@@ -187,6 +189,9 @@ impl<'a> Parser<'a> {
             match byte {
                 b'"' => {
                     self.pos += 1;
+                    if has_disallowed_control(&out) {
+                        self.has_disallowed_control = true;
+                    }
                     return Some(out);
                 }
                 b'\\' => {
@@ -321,7 +326,8 @@ mod tests {
     #[test]
     fn json_parser_handles_surrogates_rejects_deep_nesting_and_leading_zeros() {
         let parsed = parse_json(r#"{"emoji":"\uD83D\uDE80","n":42,"z":0,"f":0.5}"#).unwrap();
-        let obj = parsed.as_object().unwrap();
+        assert!(!parsed.has_disallowed_control);
+        let obj = parsed.value.as_object().unwrap();
         assert_eq!(obj.get("emoji").and_then(JsonValue::as_str), Some("🚀"));
         assert_eq!(obj.get("n").and_then(JsonValue::as_u64), Some(42));
         assert_eq!(obj.get("z").and_then(JsonValue::as_u64), Some(0));
@@ -336,9 +342,26 @@ mod tests {
             r#"{"x":"\u-001"}"#,
             r#"{"x":"\u00g0"}"#,
             r#"{"x":"\u 061"}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"outer":{"dup":"\u0000","dup":"ok"}}"#,
         ] {
             assert!(parse_json(invalid).is_none(), "must reject {invalid}");
         }
+        assert!(
+            parse_json(r#"{"k":"\u0000"}"#)
+                .unwrap()
+                .has_disallowed_control
+        );
+        assert!(
+            parse_json(r#"{"k\u0085":"ok"}"#)
+                .unwrap()
+                .has_disallowed_control
+        );
+        assert!(
+            !parse_json(r#"{"k":"ok\t\r\n"}"#)
+                .unwrap()
+                .has_disallowed_control
+        );
         let deep = format!("{}1{}", "[".repeat(100), "]".repeat(100));
         assert!(parse_json(&deep).is_none());
     }

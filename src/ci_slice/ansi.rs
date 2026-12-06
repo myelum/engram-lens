@@ -254,10 +254,30 @@ fn parse_2_digits(bytes: &[u8]) -> Option<u8> {
     }
 }
 
+fn parse_4_digits(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_digit) {
+        Some(
+            u16::from(bytes[0] - b'0') * 1000
+                + u16::from(bytes[1] - b'0') * 100
+                + u16::from(bytes[2] - b'0') * 10
+                + u16::from(bytes[3] - b'0'),
+        )
+    } else {
+        None
+    }
+}
+
+fn is_leap_year(year: u16) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+/// Strip a leading GitHub Actions RFC 3339 UTC timestamp prefix of the exact form
+/// `YYYY-MM-DDTHH:MM:SS[.f{1,9}]Z<sp|tab>`. Enforces proleptic Gregorian calendar
+/// bounds (including real leap-year rules for Feb 29) and `00..=59` seconds; leap
+/// seconds (`:60`), non-UTC offsets, and >9 fractional digits are left unstripped.
 pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
     let bytes = line.as_bytes();
     if bytes.len() < 21
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
         || bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b'T'
@@ -266,7 +286,8 @@ pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
     {
         return line;
     }
-    let (Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_4_digits(&bytes[0..4]),
         parse_2_digits(&bytes[5..7]),
         parse_2_digits(&bytes[8..10]),
         parse_2_digits(&bytes[11..13]),
@@ -278,10 +299,16 @@ pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => 29,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
         _ => return line,
     };
-    if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 59 {
         return line;
     }
     let after_z = if bytes[19] == b'Z' {

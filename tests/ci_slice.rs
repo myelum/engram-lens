@@ -1799,3 +1799,168 @@ fn ci_slice_r9_all_six_regression_cases() {
     );
     assert_eq!(jq_eval(&sde, ".stats.truncated"), "false", "{sde}");
 }
+
+#[test]
+fn ci_slice_r10_timestamp_calendar_duplicate_json_keys_and_two_part_order() {
+    // R10 P0-1: Strict proleptic Gregorian leap-year & 00..=59 seconds in GHA timestamps.
+    for valid_ts in [
+        "2024-02-29T12:34:56Z EXIT_CODE=0\n",
+        "2000-02-29T12:34:56Z EXIT_CODE=0\n",
+        "2024-02-29T23:59:59.123456789Z EXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], valid_ts.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "clean", "{valid_ts} -> {s}");
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "true", "{valid_ts} -> {s}");
+    }
+    for invalid_ts in [
+        "2023-02-29T12:34:56Z EXIT_CODE=0\n",
+        "1900-02-29T12:34:56Z EXIT_CODE=0\n",
+        "2024-01-01T12:34:60Z EXIT_CODE=0\n",
+        "2024-04-31T12:34:56Z EXIT_CODE=0\n",
+        "2024-02-29T12:34:56+00:00 EXIT_CODE=0\n",
+        "2024-02-29T12:34:56.1234567890Z EXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], invalid_ts.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{invalid_ts} -> {s}");
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "{invalid_ts} -> {s}"
+        );
+    }
+
+    // R10 P0-2: Duplicate JSON keys and decoded controls block both Cargo short-circuits.
+    for bad_clean in [
+        "{\"reason\":\"compiler-artifact\",\"junk\":\"\\u0000\",\"junk\":\"ok\"}\n\
+         {\"reason\":\"build-finished\",\"success\":true}\n",
+        "{\"reason\":\"compiler-artifact\",\"a\":1,\"a\":2}\n\
+         {\"reason\":\"build-finished\",\"success\":true}\n",
+        "{\"reason\":\"compiler-artifact\",\"k\\u0000\":\"ok\"}\n\
+         {\"reason\":\"build-finished\",\"success\":true}\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_clean.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_clean} -> {s}");
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "{bad_clean} -> {s}"
+        );
+    }
+    let warn_dup_before_err = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"w\",\"junk\":\"\\u0000\",\"junk\":\"ok\"}}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0308\"},\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":7,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched types\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n",
+    );
+    let out_wde = run_stdin(
+        &["ci-slice", "--format", "ir"],
+        warn_dup_before_err.as_bytes(),
+    );
+    let swde = String::from_utf8(out_wde.stdout).unwrap();
+    assert_eq!(jq_eval(&swde, ".outcome"), "failure", "{swde}");
+    assert_eq!(jq_eval(&swde, ".stage0_resolved"), "false", "{swde}");
+
+    // R10 P1-3: Overflow TwoPartTracker enforces strict prefix-before-suffix byte ordering.
+    let mut rev_summary = vec![b'x'; 16_384];
+    rev_summary.extend_from_slice(b"\r");
+    rev_summary.extend_from_slice(&vec![b'x'; 6_000]);
+    rev_summary.extend_from_slice(b" 1 failed Summary [\n");
+    let out_rev = run_stdin(&["ci-slice", "--format", "ir"], &rev_summary);
+    let srev = String::from_utf8(out_rev.stdout).unwrap();
+    assert_eq!(jq_eval(&srev, ".anchors | length"), "0", "{srev}");
+    assert_eq!(jq_eval(&srev, ".outcome"), "unknown", "{srev}");
+
+    let mut fwd_summary = vec![b'x'; 16_384];
+    fwd_summary.extend_from_slice(b"\r");
+    fwd_summary.extend_from_slice(&vec![b'x'; 300]);
+    fwd_summary.extend_from_slice(b"Summary [1s] ");
+    fwd_summary.extend_from_slice(&vec![b'x'; 6_000]);
+    fwd_summary.extend_from_slice(b" 1 failed\n");
+    let out_fwd = run_stdin(&["ci-slice", "--format", "ir"], &fwd_summary);
+    let sfwd = String::from_utf8(out_fwd.stdout).unwrap();
+    assert_eq!(jq_eval(&sfwd, ".outcome"), "failure", "{sfwd}");
+    assert_eq!(jq_eval(&sfwd, ".anchors[0].kind"), "test_failure", "{sfwd}");
+    assert!(
+        jq_eval(&sfwd, ".anchors[0].text").contains("Summary [1s]"),
+        "{sfwd}"
+    );
+    assert!(
+        jq_eval(&sfwd, ".anchors[0].text").contains("1 failed"),
+        "{sfwd}"
+    );
+
+    // Reversed across chunk boundaries & split prefix across drain boundary never fabricate.
+    let mut rev_cross_chunk = vec![b'x'; 16_384];
+    rev_cross_chunk.extend_from_slice(b"\r");
+    rev_cross_chunk.extend_from_slice(&vec![b'x'; 2_500]);
+    rev_cross_chunk.extend_from_slice(b" 1 failed ");
+    rev_cross_chunk.extend_from_slice(&vec![b'x'; 4_000]);
+    rev_cross_chunk.extend_from_slice(b"Summary [\n");
+    let out_rcc = run_stdin(&["ci-slice", "--format", "ir"], &rev_cross_chunk);
+    let srcc = String::from_utf8(out_rcc.stdout).unwrap();
+    assert_eq!(jq_eval(&srcc, ".anchors | length"), "0", "{srcc}");
+    assert_eq!(jq_eval(&srcc, ".outcome"), "unknown", "{srcc}");
+
+    let mut rev_split_prefix = vec![b'x'; 16_384];
+    rev_split_prefix.extend_from_slice(b"\r");
+    rev_split_prefix.extend_from_slice(&vec![b'x'; 6_130]);
+    rev_split_prefix.extend_from_slice(b" 1 failed Summary [\n");
+    let out_rsp = run_stdin(&["ci-slice", "--format", "ir"], &rev_split_prefix);
+    let srsp = String::from_utf8(out_rsp.stdout).unwrap();
+    assert_eq!(jq_eval(&srsp, ".anchors | length"), "0", "{srsp}");
+    assert_eq!(jq_eval(&srsp, ".outcome"), "unknown", "{srsp}");
+
+    for rev_tail in [
+        b" panicked at src/lib.rs:1:1 thread 'worker'\n".as_slice(),
+        b" 1 failed test result:\n",
+        b" 1 failed ===\n",
+        b" 2 errors Found \n",
+    ] {
+        let mut payload = vec![b'x'; 16_384];
+        payload.extend_from_slice(b"\r");
+        payload.extend_from_slice(&vec![b'x'; 6_000]);
+        payload.extend_from_slice(rev_tail);
+        let out_rt = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let srt = String::from_utf8(out_rt.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&srt, ".anchors | length"),
+            "0",
+            "{rev_tail:?} -> {srt}"
+        );
+        assert_eq!(
+            jq_eval(&srt, ".outcome"),
+            "unknown",
+            "{rev_tail:?} -> {srt}"
+        );
+    }
+
+    // Earlier suffix before prefix is skipped; later genuine suffix after prefix still matches.
+    let mut mixed = vec![b'x'; 16_384];
+    mixed.extend_from_slice(b"\r");
+    mixed.extend_from_slice(&vec![b'x'; 6_000]);
+    mixed.extend_from_slice(b" 1 failed Summary [1s] 2 failed\n");
+    let out_mix = run_stdin(&["ci-slice", "--format", "ir"], &mixed);
+    let smix = String::from_utf8(out_mix.stdout).unwrap();
+    assert_eq!(jq_eval(&smix, ".outcome"), "failure", "{smix}");
+    assert_eq!(jq_eval(&smix, ".anchors[0].kind"), "test_failure", "{smix}");
+    assert!(
+        jq_eval(&smix, ".anchors[0].text").contains("2 failed"),
+        "{smix}"
+    );
+
+    // ANSI escapes inside the segment do not skew clean-stream byte positions.
+    let mut ansi_fwd = vec![b'x'; 16_384];
+    ansi_fwd.extend_from_slice(b"\r");
+    for _ in 0..100 {
+        ansi_fwd.extend_from_slice(b"\x1b[31m");
+    }
+    ansi_fwd.extend_from_slice(b"Summary [1s] ");
+    ansi_fwd.extend_from_slice(&vec![b'x'; 6_000]);
+    ansi_fwd.extend_from_slice(b"\x1b[0m 1 failed\n");
+    let out_af = run_stdin(&["ci-slice", "--format", "ir"], &ansi_fwd);
+    let saf = String::from_utf8(out_af.stdout).unwrap();
+    assert_eq!(jq_eval(&saf, ".outcome"), "failure", "{saf}");
+    assert_eq!(jq_eval(&saf, ".anchors[0].kind"), "test_failure", "{saf}");
+}

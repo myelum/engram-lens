@@ -8,10 +8,8 @@ use super::{
     ansi::clean_single_segment,
     detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match},
     envelope::truncate_utf8,
-    overflow_stream::{
-        EscFilter, GhaExitMatcher, TwoPartTracker, harvest_two_part_truncated,
-        seg_prefix_is_warning,
-    },
+    overflow_stream::{EscFilter, GhaExitMatcher},
+    two_part::{TwoPartTracker, harvest_two_part_truncated, seg_prefix_is_warning},
 };
 
 const OVERFLOW_BOUNDARY_OVERLAP: usize = 128;
@@ -40,6 +38,8 @@ pub(crate) struct OverflowFinish {
 pub(crate) struct OverflowTracker {
     seg_prefix: String,
     seg_tail: Vec<u8>,
+    seg_clean_tail: String,
+    seg_clean_tail_start: u64,
     seg_truncated: bool,
     two_part: TwoPartTracker,
     esc: EscFilter,
@@ -60,6 +60,7 @@ impl OverflowTracker {
             None => line_buf,
         };
         self.feed_stream_bytes(active_seg, false);
+        self.drain_clean_tail(OVERFLOW_BOUNDARY_OVERLAP);
         if active_seg.len() > OVERFLOW_BOUNDARY_OVERLAP {
             let overlap = active_seg.len() - OVERFLOW_BOUNDARY_OVERLAP;
             self.seg_tail.extend_from_slice(&active_seg[overlap..]);
@@ -103,6 +104,8 @@ impl OverflowTracker {
     fn reset_segment(&mut self) {
         self.seg_prefix.clear();
         self.seg_tail.clear();
+        self.seg_clean_tail.clear();
+        self.seg_clean_tail_start = 0;
         self.seg_truncated = false;
         self.two_part.reset();
         self.esc.reset_segment();
@@ -118,9 +121,24 @@ impl OverflowTracker {
         self.stripped_control = false;
     }
 
+    fn drain_clean_tail(&mut self, keep: usize) {
+        if self.seg_clean_tail.len() <= keep {
+            return;
+        }
+        let mut drop_len = self.seg_clean_tail.len() - keep;
+        while drop_len < self.seg_clean_tail.len()
+            && !self.seg_clean_tail.is_char_boundary(drop_len)
+        {
+            drop_len += 1;
+        }
+        self.seg_clean_tail.drain(..drop_len);
+        self.seg_clean_tail_start = self.seg_clean_tail_start.saturating_add(drop_len as u64);
+    }
+
     fn feed_stream_bytes(&mut self, bytes: &[u8], emit: bool) {
         for &b in bytes {
             let seg_prefix = &mut self.seg_prefix;
+            let seg_clean_tail = &mut self.seg_clean_tail;
             let two_part = &mut self.two_part;
             let gha = &mut self.gha;
             let anchors = &mut self.anchors;
@@ -130,6 +148,7 @@ impl OverflowTracker {
                 {
                     seg_prefix.push(ch);
                 }
+                seg_clean_tail.push(ch);
                 two_part.feed_char(ch);
                 if let Some(text) = gha.feed_char(ch)
                     && emit
@@ -151,18 +170,24 @@ impl OverflowTracker {
         if part.is_empty() {
             return;
         }
-        self.feed_stream_bytes(part, true);
         for chunk in part.chunks(OVERFLOW_TAIL_KEEP) {
+            self.feed_stream_bytes(chunk, true);
             self.seg_tail.extend_from_slice(chunk);
-            if self.seg_tail.len() > OVERFLOW_TAIL_LIMIT {
+            if self.seg_tail.len() > OVERFLOW_TAIL_LIMIT
+                || self.seg_clean_tail.len() > OVERFLOW_TAIL_LIMIT
+            {
                 self.harvest_current_segment(false);
-                let mut drop_len = self.seg_tail.len() - OVERFLOW_TAIL_KEEP;
-                let max_nudge = (drop_len + 3).min(self.seg_tail.len());
-                while drop_len < max_nudge && (self.seg_tail[drop_len] & 0b1100_0000) == 0b1000_0000
-                {
-                    drop_len += 1;
+                if self.seg_tail.len() > OVERFLOW_TAIL_KEEP {
+                    let mut drop_len = self.seg_tail.len() - OVERFLOW_TAIL_KEEP;
+                    let max_nudge = (drop_len + 3).min(self.seg_tail.len());
+                    while drop_len < max_nudge
+                        && (self.seg_tail[drop_len] & 0b1100_0000) == 0b1000_0000
+                    {
+                        drop_len += 1;
+                    }
+                    self.seg_tail.drain(..drop_len);
                 }
-                self.seg_tail.drain(..drop_len);
+                self.drain_clean_tail(OVERFLOW_TAIL_KEEP);
                 self.seg_truncated = true;
             }
         }
@@ -171,10 +196,12 @@ impl OverflowTracker {
     fn harvest_current_segment(&mut self, is_segment_end: bool) {
         if is_segment_end {
             let seg_prefix = &mut self.seg_prefix;
+            let seg_clean_tail = &mut self.seg_clean_tail;
             let two_part = &mut self.two_part;
             let gha = &mut self.gha;
             let anchors = &mut self.anchors;
             self.esc.finish_segment(|ch| {
+                seg_clean_tail.push(ch);
                 two_part.feed_char(ch);
                 if let Some(text) = gha.feed_char(ch)
                     && !seg_prefix_is_warning(seg_prefix)
@@ -217,7 +244,8 @@ impl OverflowTracker {
             for anchor in harvest_two_part_truncated(
                 &self.seg_prefix,
                 &self.two_part,
-                &tail_clean.text,
+                &self.seg_clean_tail,
+                self.seg_clean_tail_start,
                 is_segment_end,
                 MAX_OVERFLOW_SNIPPET_BYTES,
             ) {

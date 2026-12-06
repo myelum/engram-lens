@@ -2,10 +2,10 @@
 
 use super::{
     FailureHints,
-    ansi::{clean_single_segment, has_disallowed_control},
+    ansi::clean_single_segment,
     envelope::truncate_utf8,
     hints::cap_field,
-    json_parse::{JsonValue, parse_json},
+    json_parse::{JsonValue, ParsedJson, parse_json},
 };
 use std::collections::HashMap;
 
@@ -97,15 +97,14 @@ impl CargoJsonTracker {
         let Ok(strict_str) = std::str::from_utf8(trimmed) else {
             return self.mark_malformed();
         };
-        let Some(JsonValue::Object(obj)) = parse_json(strict_str) else {
+        let Some(ParsedJson {
+            value: JsonValue::Object(obj),
+            has_disallowed_control: has_ctrl,
+        }) = parse_json(strict_str)
+        else {
             return self.mark_malformed();
         };
-        let has_ctrl = obj
-            .iter()
-            .any(|(k, v)| has_disallowed_control(k) || v.has_disallowed_control());
-        if has_ctrl {
-            self.saw_control_or_bad_escape = true;
-        }
+        self.saw_control_or_bad_escape |= has_ctrl;
         let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
             return self.mark_malformed();
         };

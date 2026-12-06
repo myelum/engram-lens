@@ -15,11 +15,45 @@ permissions:
 
 jobs:
   gate:
-    uses: myelum/ci/.github/workflows/rust-linux-gate.yml@b6a02ce6db2305b3cab9369ca8b39b07f3d15b57
-    with:
-      cache-key: engram-lens-linux-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system CLI backends for integration tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils ripgrep fd-find
+          sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
+
+      - uses: myelum/ci/actions/setup-rust@07736c649d82afa5aa2e48782b46ffd8c97c1adc
+        with:
+          components: rustfmt, clippy
+          cache-key: engram-lens-linux-gate
+          tools: cargo-nextest@0.9.148,cargo-deny@0.20.2,cargo-audit@0.22.2,jaq@3.2.0,cargo-binstall@1.29.0
+
+      - name: Install Rust CLI backends for integration tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cargo binstall --no-confirm --locked eza du-dust tokei ast-grep difftastic sd
+          for bin in rg fd eza dust tokei ast-grep jaq difft sd pdfinfo pdftotext; do
+            command -v "$bin" >/dev/null || { echo "missing backend: $bin" >&2; exit 1; }
+          done
+
+      - name: Run Rust gate
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo deny --locked check
+          cargo audit
+          cargo nextest run --locked --workspace --no-fail-fast
+          cargo test --locked --workspace --doc
 
   hygiene:
-    uses: myelum/ci/.github/workflows/hygiene-gate.yml@b6a02ce6db2305b3cab9369ca8b39b07f3d15b57
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@07736c649d82afa5aa2e48782b46ffd8c97c1adc
     with:
       check-plans: true

@@ -22,10 +22,12 @@ engram-lens is a Rust CLI for inspecting a workspace and running selected Cargo 
 | Text from selected PDF pages | `engram-lens pdf-text --from 2 --to 4 report.pdf` | Poppler `pdftotext`, labeled pages, no OCR |
 | One bounded HTTP request | `engram-lens http-probe --head https://example.com/` | `curl` 8.4+; public HTTPS and explicit literal loopback |
 | Verify installed backends & OS support | `engram-lens doctor [--json]` | engram-lens |
+| Compress CI/compiler/test logs to a bounded failure window | `engram-lens ci-slice [--format ir\|json\|text] [LOG]` | engram-lens |
 
 ```sh
 engram-lens doctor
 engram-lens doctor --json
+engram-lens ci-slice --format ir build.log
 engram-lens --max-lines 20 search --glob '*.rs' 'fn main' src
 engram-lens search --mode exists --fixed 'needle' src
 engram-lens search --stdin --fixed -- '--flag' < log.txt

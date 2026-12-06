@@ -1,6 +1,7 @@
 //! Typed arguments and explicit backend commands for inspection and Cargo checks.
 
 use crate::{
+    ci_slice::CiSliceArgs,
     doctor::{self, AST_GREP_CANDIDATES, DoctorArgs, FD_CANDIDATES, JSON_CANDIDATES},
     http::HttpProbe,
     pdf::{self, PdfText},
@@ -17,12 +18,12 @@ use std::{
 #[derive(Parser)]
 #[command(version, about)]
 pub(crate) struct Cli {
-    /// Maximum bytes retained separately for stdout and stderr.
-    #[arg(long, global = true, default_value_t = 12_000, value_parser = value_parser!(u32).range(1..=1_048_576))]
-    pub max_bytes: u32,
-    /// Maximum lines retained separately for stdout and stderr.
-    #[arg(long, global = true, default_value_t = 100, value_parser = value_parser!(u32).range(1..=10_000))]
-    pub max_lines: u32,
+    /// Maximum bytes retained separately for stdout and stderr (default: 12000, or 24000 for ci-slice).
+    #[arg(long, global = true, value_parser = value_parser!(u32).range(1..=1_048_576))]
+    pub max_bytes: Option<u32>,
+    /// Maximum lines retained separately for stdout and stderr (default: 100, or 250 for ci-slice, max 300).
+    #[arg(long, global = true, value_parser = value_parser!(u32).range(1..=10_000))]
+    pub max_lines: Option<u32>,
     /// Deadline in milliseconds (default: 10000 for inspection, 120000 for Cargo).
     #[arg(long, global = true, value_parser = value_parser!(u64).range(1..=1_800_000))]
     pub timeout_ms: Option<u64>,
@@ -37,6 +38,8 @@ pub(crate) enum Action {
     Search(Search),
     /// Check backend tool availability, fallbacks, and OS capabilities.
     Doctor(DoctorArgs),
+    /// Slice a CI, compiler, or test log into a bounded failure window (`ir.v1`).
+    CiSlice(CiSliceArgs),
     /// Read numbered line ranges from one or more regular files.
     Read(ReadArgs),
     /// Find paths with fd (or fdfind); defaults to all visible paths below the current directory.
@@ -237,6 +240,7 @@ impl Action {
     pub fn inherits_stdin(&self) -> bool {
         matches!(self, Self::Search(search) if search.stdin)
             || matches!(self, Self::Json { path: None, .. })
+            || matches!(self, Self::CiSlice(args) if args.reads_stdin())
     }
 
     /// Build a backend command as an argument vector, never as shell source.
@@ -326,7 +330,7 @@ impl Action {
             Self::RunCheck { recipe, path } => recipe.command(path)?,
             Self::PdfInfo { path } => pdf::info(path)?,
             Self::PdfText(args) => args.command()?,
-            Self::Read(_) | Self::HttpProbe(_) | Self::Doctor(_) => {
+            Self::Read(_) | Self::HttpProbe(_) | Self::Doctor(_) | Self::CiSlice(_) => {
                 return Err(io::Error::other("action requires specialized preparation"));
             }
         };

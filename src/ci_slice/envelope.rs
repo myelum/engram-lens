@@ -1,6 +1,6 @@
 //! Anchor-first window budgeting and full-envelope bounded `ir.v1`/`json`/`text` rendering.
 
-use super::{RetainedLine, SliceResult, check_deadline};
+use super::{Outcome, RetainedLine, SliceResult, check_deadline};
 use crate::doctor::json_str;
 use std::{fmt::Write as _, io, time::Instant};
 
@@ -150,8 +150,13 @@ fn priority_order(lines: &[RetainedLine]) -> Vec<usize> {
     order
 }
 
-/// Render bounded plain text output, prioritizing failure lines over metadata under tight caps.
-pub(crate) fn render_text(result: &SliceResult, max_lines: usize, max_bytes: usize) -> String {
+/// Render bounded plain text output with anchor-first selection under tight line/byte caps.
+pub(crate) fn render_text(
+    result: &SliceResult,
+    window_lines: &[RetainedLine],
+    max_lines: usize,
+    max_bytes: usize,
+) -> String {
     let sha_short = &result.stats.input_sha256[..12];
     let header = format!(
         "# ci-slice outcome={} stage0_resolved={} input_lines={} kept_lines={} sha256={sha_short}",
@@ -160,31 +165,30 @@ pub(crate) fn render_text(result: &SliceResult, max_lines: usize, max_bytes: usi
         result.stats.input_lines,
         result.stats.kept_lines,
     );
-    if !result.window.is_empty() && (max_lines == 1 || max_bytes < header.len() + 16) {
-        let mut body = String::new();
-        for line in result.window.lines().take(max_lines) {
-            if !body.is_empty() {
-                body.push('\n');
-            }
-            body.push_str(line);
-        }
+    if !window_lines.is_empty() && (max_lines == 1 || max_bytes < header.len() + 16) {
+        let (mut body, _) = build_window(window_lines, max_lines, max_bytes);
         if body.len() < max_bytes {
             body.push('\n');
         }
         let (capped, _) = truncate_utf8(&body, max_bytes);
         return capped.to_owned();
     }
-    let mut full = header;
-    if !result.window.is_empty() && max_lines > 1 {
-        for line in result.window.lines().take(max_lines - 1) {
-            if full.len() + 1 + line.len() + 1 > max_bytes {
-                break;
-            }
-            full.push('\n');
-            full.push_str(line);
-        }
+    if window_lines.is_empty() {
+        let full = format!("{header}\n");
+        let (capped, _) = truncate_utf8(&full, max_bytes);
+        return capped.to_owned();
     }
-    full.push('\n');
+    let body_budget = max_bytes.saturating_sub(header.len() + 2);
+    let (body, _) = build_window(window_lines, max_lines - 1, body_budget);
+    if body.is_empty() {
+        let (mut fallback, _) = build_window(window_lines, max_lines, max_bytes);
+        if fallback.len() < max_bytes {
+            fallback.push('\n');
+        }
+        let (capped, _) = truncate_utf8(&fallback, max_bytes);
+        return capped.to_owned();
+    }
+    let full = format!("{header}\n{body}\n");
     let (capped, _) = truncate_utf8(&full, max_bytes);
     capped.to_owned()
 }
@@ -208,14 +212,30 @@ pub(crate) fn render_bounded_json(
         if base_no_win < max_bytes {
             let (new_win, _) = build_window(window_lines, max_lines, max_bytes - base_no_win);
             result.window = new_win;
-            trim_window_for_json_escape(result, max_bytes, pretty);
+            rebuild_window_to_fit(result, window_lines, max_lines, max_bytes, pretty);
         } else {
             while !result.anchors.is_empty() && render_json_once(result, pretty).len() > max_bytes {
                 result.anchors.pop();
             }
-            shrink_failure_fields_to_fit(result, max_bytes, pretty);
+            let base_after = render_json_once(result, pretty).len();
+            if base_after < max_bytes && !window_lines.is_empty() {
+                let (new_win, _) = build_window(window_lines, max_lines, max_bytes - base_after);
+                result.window = new_win;
+                rebuild_window_to_fit(result, window_lines, max_lines, max_bytes, pretty);
+            } else {
+                shrink_failure_fields_to_fit(result, max_bytes, pretty);
+            }
         }
         sync_window_stats(result);
+        rendered = render_json_once(result, pretty);
+    }
+    // P1-2: never keep `stage0_resolved: true` on a failure whose usable diagnostic was stripped.
+    if result.stage0_resolved
+        && result.outcome == Outcome::Failure
+        && result.window.is_empty()
+        && result.anchors.is_empty()
+    {
+        result.stage0_resolved = false;
         rendered = render_json_once(result, pretty);
     }
     for _ in 0..5 {
@@ -229,11 +249,18 @@ pub(crate) fn render_bounded_json(
         if rendered.len() > max_bytes {
             result.stats.add_reason("envelope");
             if !result.window.is_empty() {
-                trim_window_for_json_escape(result, max_bytes, pretty);
+                rebuild_window_to_fit(result, window_lines, max_lines, max_bytes, pretty);
             } else if !result.anchors.is_empty() {
                 result.anchors.pop();
             } else {
                 shrink_failure_fields_to_fit(result, max_bytes, pretty);
+            }
+            if result.stage0_resolved
+                && result.outcome == Outcome::Failure
+                && result.window.is_empty()
+                && result.anchors.is_empty()
+            {
+                result.stage0_resolved = false;
             }
             sync_window_stats(result);
             rendered = render_json_once(result, pretty);
@@ -274,7 +301,13 @@ fn shrink_failure_fields_to_fit(result: &mut SliceResult, max_bytes: usize, pret
     }
 }
 
-fn trim_window_for_json_escape(result: &mut SliceResult, max_bytes: usize, pretty: bool) {
+fn rebuild_window_to_fit(
+    result: &mut SliceResult,
+    window_lines: &[RetainedLine],
+    max_lines: usize,
+    max_bytes: usize,
+    pretty: bool,
+) {
     while !result.window.is_empty() {
         let len = render_json_once(result, pretty).len();
         if len <= max_bytes {
@@ -282,8 +315,18 @@ fn trim_window_for_json_escape(result: &mut SliceResult, max_bytes: usize, prett
         }
         let excess = len - max_bytes;
         let target = result.window.len().saturating_sub(excess.max(1));
-        let (cut, _) = truncate_utf8(&result.window, target);
-        result.window = cut.to_owned();
+        if target == 0 {
+            result.window.clear();
+            break;
+        }
+        // P1-5: re-run anchor-first `build_window` instead of cutting from the end of `window`.
+        let (rebuilt, _) = build_window(window_lines, max_lines, target);
+        if rebuilt.len() >= result.window.len() {
+            let (cut, _) = truncate_utf8(&result.window, target);
+            result.window = cut.to_owned();
+        } else {
+            result.window = rebuilt;
+        }
     }
 }
 

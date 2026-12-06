@@ -21,6 +21,12 @@ pub(crate) struct Sha256 {
     total_bytes: u64,
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
     pub(crate) fn new() -> Self {
         Self {

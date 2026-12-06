@@ -667,6 +667,168 @@ fn ci_slice_r2_p1_6_blocked_stdout_pipe_exits_124_promptly() {
 }
 
 #[test]
+fn ci_slice_r3_all_eight_regression_cases() {
+    // R3 P0-1: uppercase 1 FAILED, missing count, u64 overflow, strict Cargo progress grammar,
+    // and long >1 KiB suffix classified BEFORE 1 KiB retention clipping.
+    let long_suffix = format!(
+        "Compiling foo v1.0.0 ({}) disk crashed\nFinished `dev` profile in 1s\n",
+        "a".repeat(1200)
+    );
+    for sample in [
+        "test result: ok. 1 passed; 1 FAILED\n",
+        "test result: ok. 1 passed;\n",
+        "test result: ok. 1 passed; 999999999999999999999999999 failed\n",
+        "Compiling foo v1 disk crashed\nFinished `dev` profile in 1s\n",
+        long_suffix.as_str(),
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "sample must not resolve clean: {sample:?}"
+        );
+        assert_ne!(
+            jq_eval(&s, ".outcome"),
+            "clean",
+            "sample must not be clean: {sample:?}"
+        );
+    }
+
+    // R3 P0-2: malformed `\u+061` JSON escape must NOT resolve clean.
+    let bad_u = br#"{"reason":"build-finished","success":true,"x":"\u+061"}"#;
+    let mut bad_u_line = bad_u.to_vec();
+    bad_u_line.push(b'\n');
+    let out = run_stdin(&["ci-slice", "--format", "ir"], &bad_u_line);
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".stage0_resolved"), "false");
+    assert_ne!(jq_eval(&s, ".outcome"), "clean");
+
+    // R3 P1-1: build-finished: false followed by compiler-artifact / warning / build-finished: true
+    // must NOT short-circuit stage0_resolved: true.
+    let err_line = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched types\\n\"}}\n";
+    let bf_false = "{\"reason\":\"build-finished\",\"success\":false}\n";
+    for trailing in [
+        "{\"reason\":\"compiler-artifact\",\"package_id\":\"p\"}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"w\",\"spans\":[]}}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n",
+    ] {
+        let combined = format!("{err_line}{bf_false}{trailing}");
+        let out = run_stdin(&["ci-slice", "--format", "ir"], combined.as_bytes());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "non-terminal failure short-circuited on trailing {trailing:?}"
+        );
+    }
+
+    // R3 P1-2: `--max-bytes 550` on complete E0308 either preserves diagnostic text OR sets stage0_resolved: false;
+    // at tiny cap (`--max-bytes 475`) where both window & anchors are stripped, MUST set stage0_resolved: false.
+    let complete_err = format!("{err_line}{bf_false}");
+    for cap in ["550", "500", "475"] {
+        let out = run_stdin(
+            &["--max-bytes", cap, "ci-slice", "--format", "ir"],
+            complete_err.as_bytes(),
+        );
+        let s = String::from_utf8(out.stdout).unwrap();
+        let resolved = jq_eval(&s, ".stage0_resolved");
+        let win = jq_eval(&s, ".window");
+        let anchors_len: usize = jq_eval(&s, ".anchors | length").parse().unwrap();
+        if resolved == "true" {
+            assert!(
+                !win.is_empty() || anchors_len > 0,
+                "cap={cap}: stage0_resolved=true with no diagnostic text: {s}"
+            );
+        }
+    }
+
+    // R3 P1-3: unexplained plain line between structured error and build-finished: false is retained!
+    let mixed_plain = format!(
+        "unexplained prefix diagnostic\n{err_line}unexplained extra catastrophic diagnostic\n{bf_false}"
+    );
+    let out = run_stdin(&["ci-slice", "--format", "ir"], mixed_plain.as_bytes());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".stage0_resolved"), "false");
+    let win = jq_eval(&s, ".window");
+    assert!(win.contains("mismatched types"), "win={win:?}");
+    assert!(
+        win.contains("unexplained extra catastrophic diagnostic"),
+        "mixed plain text dropped from window: {win:?}"
+    );
+    assert!(
+        win.contains("unexplained prefix diagnostic"),
+        "prefix plain text dropped from window: {win:?}"
+    );
+
+    // R3 P1-4: 16 KiB boundary-straddling anchor AND 5th late real failure after 4 decoys.
+    let mut straddle = vec![b'x'; 16_384 - 4];
+    straddle.extend_from_slice(b"error: end failure\n");
+    let out = run_stdin(&["ci-slice", "--format", "ir"], &straddle);
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".outcome"), "failure");
+    assert!(jq_eval(&s, ".window").contains("end failure"));
+
+    let mut late_anchor = vec![b'x'; 16_384];
+    for i in 1..=4 {
+        late_anchor.extend_from_slice(format!("error: decoy {i} ").as_bytes());
+        late_anchor.extend_from_slice(&vec![b'y'; 2500]);
+    }
+    late_anchor.extend_from_slice(b"error: REAL FAILURE\n");
+    let out = run_stdin(&["ci-slice", "--format", "ir"], &late_anchor);
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".outcome"), "failure");
+    assert!(
+        jq_eval(&s, ".window").contains("REAL FAILURE"),
+        "late 5th overflow anchor was lost: {}",
+        jq_eval(&s, ".window")
+    );
+
+    // R3 P1-5: `context before\nerror: bad\n` preserves anchor under tight text & JSON budgets.
+    let ctx_before = b"context before\nerror: bad\n";
+    let txt_out = run_stdin(
+        &[
+            "--max-lines",
+            "2",
+            "--max-bytes",
+            "130",
+            "ci-slice",
+            "--format",
+            "text",
+        ],
+        ctx_before,
+    );
+    let txt = String::from_utf8(txt_out.stdout).unwrap();
+    assert!(txt.len() <= 130);
+    assert!(txt.lines().count() <= 2);
+    assert!(
+        txt.contains("error: bad"),
+        "text output dropped anchor for context: {txt:?}"
+    );
+
+    let json_540 = run_stdin(
+        &["--max-bytes", "540", "ci-slice", "--format", "ir"],
+        ctx_before,
+    );
+    let s540 = String::from_utf8(json_540.stdout).unwrap();
+    assert!(s540.len() <= 540, "len={}", s540.len());
+    assert!(
+        jq_eval(&s540, ".window").contains("error: bad"),
+        "JSON window dropped anchor for context: {s540}"
+    );
+
+    // R3 P2-1: 2 KiB retained line clipping (well below 16 KiB raw cap) sets truncated: true.
+    let mut clipped = b"error: ".to_vec();
+    clipped.extend_from_slice(&vec![b'x'; 2000]);
+    clipped.extend_from_slice(b" UNIQUE_SUFFIX\n");
+    let out = run_stdin(&["ci-slice", "--format", "ir"], &clipped);
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".stats.truncated"), "true");
+    assert!(jq_eval(&s, ".stats.truncation_reasons | join(\",\")").contains("window"));
+}
+
+#[test]
 fn ci_slice_p0_2_p1_5_p1_6_p2_1_streaming_timeout_newlines_and_escapes() {
     // P0-2: >16 MiB log with failure at the very end must NOT be hidden as clean.
     let mut big = Vec::with_capacity(17 * 1024 * 1024 + 256);

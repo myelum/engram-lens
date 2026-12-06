@@ -18,7 +18,7 @@ use crate::{capture::Limits, read::open_regular};
 use cargo_json::CargoFinal;
 use clap::{Args, ValueEnum};
 use envelope::{build_window, render_bounded_json, render_text};
-use scanner::{ScanOutput, Scanner};
+use scanner::Scanner;
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -134,6 +134,26 @@ impl SliceStats {
     }
 }
 
+pub(crate) struct ScanOutput {
+    pub input_lines: usize,
+    pub input_bytes: usize,
+    pub non_ws_lines: usize,
+    pub stream_capped: bool,
+    pub line_capped: bool,
+    pub retained_line_clipped: bool,
+    pub ansi_stripped: bool,
+    pub malformed_escape: bool,
+    pub completed_clean: bool,
+    pub unexplained_lines: usize,
+    pub input_sha256: String,
+    pub cargo_final: CargoFinal,
+    pub plain_hints: FailureHints,
+    pub anchors: Vec<Anchor>,
+    pub retained: (Vec<RetainedLine>, bool),
+    pub green_tail: Vec<RetainedLine>,
+    pub unknown_tail: Vec<RetainedLine>,
+}
+
 pub(crate) struct SliceResult {
     pub stage0_resolved: bool,
     pub outcome: Outcome,
@@ -175,7 +195,7 @@ pub(crate) fn run(args: &CiSliceArgs, limits: Limits, deadline: Instant) -> io::
             true,
             deadline,
         )?,
-        SliceFormat::Text => render_text(&result, max_lines, max_bytes),
+        SliceFormat::Text => render_text(&result, &window_lines, max_lines, max_bytes),
     };
     check_deadline(deadline)?;
     Ok(rendered)
@@ -244,10 +264,9 @@ fn assemble_result(
                 has_failure,
                 fallback_failure,
             } => {
-                let (mut lines, overflowed) = scan.retained;
-                if lines.is_empty() {
-                    lines = scan.unknown_tail;
-                }
+                // P1-3: merge unexplained plain-text/unknown records alongside structured lines.
+                let (lines, overflowed) =
+                    merge_mixed_lines(scan.retained.0, scan.unknown_tail, scan.retained.1);
                 let outcome = if has_failure || !scan.anchors.is_empty() {
                     Outcome::Failure
                 } else {
@@ -304,7 +323,7 @@ fn assemble_result(
     if scan.line_capped {
         stats.add_reason("line");
     }
-    if extra_trunc || win_trunc {
+    if extra_trunc || win_trunc || scan.retained_line_clipped {
         stats.add_reason("window");
     }
     let result = SliceResult {
@@ -316,6 +335,35 @@ fn assemble_result(
         window,
     };
     (result, window_lines)
+}
+
+fn merge_mixed_lines(
+    retained: Vec<RetainedLine>,
+    unknown: Vec<RetainedLine>,
+    already_overflowed: bool,
+) -> (Vec<RetainedLine>, bool) {
+    if unknown.is_empty() {
+        return (retained, already_overflowed);
+    }
+    if retained.is_empty() {
+        return (unknown, already_overflowed);
+    }
+    let mut combined: Vec<RetainedLine> = retained.into_iter().filter(|l| l.line_no > 0).collect();
+    for mut u in unknown {
+        if !combined
+            .iter()
+            .any(|r| r.line_no == u.line_no && r.text == u.text)
+        {
+            u.is_anchor = true;
+            combined.push(u);
+        }
+    }
+    combined.sort_by_key(|l| l.line_no);
+    let capped = combined.len() > 520;
+    if capped {
+        combined.truncate(520);
+    }
+    (combined, already_overflowed || capped)
 }
 
 fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {

@@ -44,11 +44,19 @@ struct PrimaryError {
     has_usable_content: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TerminalBuild {
+    #[default]
+    None,
+    Succeeded,
+    Failed,
+}
+
 #[derive(Default)]
 pub(crate) struct CargoJsonTracker {
     saw_cargo_json: bool,
-    terminal_build_ok: bool,
-    saw_build_finished_failed: bool,
+    terminal_build: TerminalBuild,
+    ever_failed_build: bool,
     saw_failure_note: bool,
     saw_ice: bool,
     saw_unknown_or_malformed: bool,
@@ -69,35 +77,35 @@ impl CargoJsonTracker {
         }
         if trimmed[0] != b'{' {
             self.saw_plain_text = true;
-            self.terminal_build_ok = false;
+            self.terminal_build = TerminalBuild::None;
             return CargoLineResult::PlainText;
         }
         let Ok(strict_str) = std::str::from_utf8(trimmed) else {
             self.saw_unknown_or_malformed = true;
-            self.terminal_build_ok = false;
+            self.terminal_build = TerminalBuild::None;
             return CargoLineResult::UnknownOrMalformedJson;
         };
         let Some(JsonValue::Object(obj)) = parse_json(strict_str) else {
             self.saw_unknown_or_malformed = true;
-            self.terminal_build_ok = false;
+            self.terminal_build = TerminalBuild::None;
             return CargoLineResult::UnknownOrMalformedJson;
         };
         let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
             self.saw_unknown_or_malformed = true;
-            self.terminal_build_ok = false;
+            self.terminal_build = TerminalBuild::None;
             return CargoLineResult::UnknownOrMalformedJson;
         };
         match reason {
             "compiler-artifact" | "build-script-executed" => {
                 self.saw_cargo_json = true;
-                self.terminal_build_ok = false;
+                self.terminal_build = TerminalBuild::None;
                 CargoLineResult::BenignJson
             }
             "build-finished" => self.handle_build_finished(&obj),
             "compiler-message" => self.handle_compiler_message(line_no, &obj),
             _ => {
                 self.saw_unknown_or_malformed = true;
-                self.terminal_build_ok = false;
+                self.terminal_build = TerminalBuild::None;
                 CargoLineResult::UnknownOrMalformedJson
             }
         }
@@ -107,14 +115,16 @@ impl CargoJsonTracker {
         self.saw_cargo_json = true;
         match obj.get("success").and_then(JsonValue::as_bool) {
             Some(true) => {
-                if !self.saw_build_finished_failed {
-                    self.terminal_build_ok = true;
-                }
+                self.terminal_build = if self.ever_failed_build {
+                    TerminalBuild::None
+                } else {
+                    TerminalBuild::Succeeded
+                };
                 CargoLineResult::BenignJson
             }
             Some(false) => {
-                self.saw_build_finished_failed = true;
-                self.terminal_build_ok = false;
+                self.ever_failed_build = true;
+                self.terminal_build = TerminalBuild::Failed;
                 CargoLineResult::FailureJson {
                     rendered_lines: vec!["cargo build-finished: success=false".to_owned()],
                     anchor_text: "cargo build-finished: success=false".to_owned(),
@@ -122,7 +132,7 @@ impl CargoJsonTracker {
             }
             None => {
                 self.saw_unknown_or_malformed = true;
-                self.terminal_build_ok = false;
+                self.terminal_build = TerminalBuild::None;
                 CargoLineResult::UnknownOrMalformedJson
             }
         }
@@ -134,7 +144,7 @@ impl CargoJsonTracker {
         obj: &HashMap<String, JsonValue>,
     ) -> CargoLineResult {
         self.saw_cargo_json = true;
-        self.terminal_build_ok = false;
+        self.terminal_build = TerminalBuild::None;
         let Some(msg) = obj.get("message").and_then(JsonValue::as_object) else {
             self.saw_unknown_or_malformed = true;
             return CargoLineResult::UnknownOrMalformedJson;
@@ -206,8 +216,8 @@ impl CargoJsonTracker {
         if !self.saw_cargo_json {
             return CargoFinal::NotCargo;
         }
-        let clean_eligible = self.terminal_build_ok
-            && !self.saw_build_finished_failed
+        let clean_eligible = self.terminal_build == TerminalBuild::Succeeded
+            && !self.ever_failed_build
             && self.error_count == 0
             && !self.saw_failure_note
             && !self.saw_unknown_or_malformed
@@ -218,7 +228,7 @@ impl CargoJsonTracker {
             return CargoFinal::ResolvedClean;
         }
         if let Some(primary) = self.primary_error {
-            let short_circuit = self.saw_build_finished_failed
+            let short_circuit = self.terminal_build == TerminalBuild::Failed
                 && self.specific_error_count == 1
                 && primary.has_usable_content
                 && !self.saw_ice
@@ -240,8 +250,7 @@ impl CargoJsonTracker {
                 fallback_failure: primary.failure,
             };
         }
-        let has_failure =
-            self.saw_build_finished_failed || self.error_count > 0 || self.saw_failure_note;
+        let has_failure = self.ever_failed_build || self.error_count > 0 || self.saw_failure_note;
         CargoFinal::Unresolved {
             has_failure,
             fallback_failure: FailureHints::default(),

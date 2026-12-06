@@ -235,6 +235,9 @@ impl<'a> Parser<'a> {
 
     fn parse_hex4(&mut self) -> Option<u16> {
         let hex = self.bytes.get(self.pos..self.pos + 4)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         let text = std::str::from_utf8(hex).ok()?;
         let val = u16::from_str_radix(text, 16).ok()?;
         self.pos += 4;
@@ -317,6 +320,10 @@ mod tests {
             r#"{"n":00}"#,
             r#"{"n":1.}"#,
             r#"{"n":1e}"#,
+            r#"{"x":"\u+061"}"#,
+            r#"{"x":"\u-001"}"#,
+            r#"{"x":"\u00g0"}"#,
+            r#"{"x":"\u 061"}"#,
         ] {
             assert!(parse_json(invalid).is_none(), "must reject {invalid}");
         }

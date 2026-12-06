@@ -5,8 +5,10 @@ use clap::Args;
 use std::{
     collections::BTreeSet,
     io::{self, Read},
-    net::IpAddr,
+    net::{IpAddr, ToSocketAddrs},
     process::{Command, Stdio},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -25,6 +27,7 @@ pub(crate) struct HttpProbe {
 }
 
 const MAX_CURL_WRITEOUT_PATH: usize = 500;
+const MAX_RESOLVED_ADDRESSES: usize = 256;
 
 /// Prepared curl invocation. The private file receives only a numeric status, not headers.
 pub(crate) struct Request {
@@ -285,63 +288,59 @@ fn parse_digits(part: &str) -> Option<u32> {
     part.parse().ok()
 }
 
-// Resolve once, reject mixed public/private answers, and pin the approved answers in curl.
+// Resolve once via native OS DNS, reject mixed public/private answers, and pin in curl.
 fn resolve(host: &str, port: u16, deadline: Instant) -> Result<String, PrepareError> {
-    resolve_with("getent", host, port, deadline)
+    resolve_with(host, port, deadline, lookup_native)
 }
 
-fn resolve_with(
-    resolver: &str,
+fn lookup_native(host: &str, port: u16, deadline: Instant) -> io::Result<Vec<IpAddr>> {
+    let timeout = remaining(deadline)?;
+    let host_owned = host.to_owned();
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("engram-lens-dns".to_owned())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>());
+            let _ = tx.send(result);
+        })
+        .map_err(|error| {
+            io::Error::other(format!("public HTTPS hostname resolution failed: {error}"))
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(ips)) => Ok(ips),
+        Ok(Err(error)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("could not resolve a bounded address list: {error}"),
+        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "hostname resolution timed out",
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(invalid("could not resolve a bounded address list"))
+        }
+    }
+}
+
+fn resolve_with<F>(
     host: &str,
     port: u16,
     deadline: Instant,
-) -> Result<String, PrepareError> {
+    lookup: F,
+) -> Result<String, PrepareError>
+where
+    F: FnOnce(&str, u16, Instant) -> io::Result<Vec<IpAddr>>,
+{
     validate_dns(host)?;
     let _ = remaining(deadline)?;
-    let mut cmd = Command::new(resolver);
-    cmd.args(["--", "ahosts", host]).stdin(Stdio::null());
-    let result = capture::run(
-        &mut cmd,
-        Limits {
-            bytes: 16_384,
-            lines: 256,
-        },
-        deadline,
-    )
-    .map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            PrepareError::MissingBackend("getent")
-        } else {
-            PrepareError::Io(io::Error::other(format!(
-                "public HTTPS hostname resolution failed: {error}"
-            )))
-        }
-    })?;
-    match result.end {
-        End::Exited(status) if status.success() && !result.stdout.truncated => {}
-        End::TimedOut => {
-            return Err(
-                io::Error::new(io::ErrorKind::TimedOut, "hostname resolution timed out").into(),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        End::Cancelled(code) => {
-            return Err(PrepareError::Cancelled {
-                backend: "getent",
-                code,
-            });
-        }
-        _ => return Err(invalid("could not resolve a bounded address list").into()),
+    let ips = lookup(host, port, deadline)?;
+    if ips.len() > MAX_RESOLVED_ADDRESSES {
+        return Err(invalid("could not resolve a bounded address list").into());
     }
-    let output =
-        std::str::from_utf8(&result.stdout.data).map_err(|_| invalid("invalid resolver output"))?;
     let mut addresses = BTreeSet::new();
-    for line in output.lines() {
-        let ip: IpAddr = line
-            .split_whitespace()
-            .next()
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(|| invalid("invalid resolver address"))?;
+    for ip in ips {
         verify_ip(ip, false)?;
         addresses.insert(if ip.is_ipv6() {
             format!("[{ip}]")
@@ -477,15 +476,154 @@ mod tests {
     }
 
     #[test]
-    fn absent_resolver_reports_not_found() {
-        let error = resolve_with(
-            "engram-lens-absent-resolver",
-            "example.com",
-            443,
-            Instant::now() + Duration::from_secs(5),
-        )
-        .expect_err("absent resolver");
-        assert!(matches!(error, PrepareError::MissingBackend("getent")));
+    fn resolve_with_pins_public_ipv4_and_ipv6_and_rejects_mixed_private() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pinned = resolve_with("fixture.test", 443, deadline, |_, _, _| {
+            Ok(vec![
+                "2606:4700:4700::1111".parse().unwrap(),
+                "93.184.216.34".parse().unwrap(),
+                "93.184.216.34".parse().unwrap(),
+            ])
+        })
+        .expect("public answers should pin");
+        assert_eq!(
+            pinned,
+            "fixture.test:443:93.184.216.34,[2606:4700:4700::1111]"
+        );
+
+        for private_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let err = resolve_with("fixture.test", 443, deadline, |_, _, _| {
+                Ok(vec![
+                    "93.184.216.34".parse().unwrap(),
+                    private_ip.parse().unwrap(),
+                ])
+            })
+            .expect_err(&format!("mixed public + {private_ip} must fail"));
+            match err {
+                PrepareError::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+                    assert!(
+                        io_err.to_string().contains("not a public IP address"),
+                        "{private_ip}: {io_err}"
+                    );
+                }
+                other => panic!("unexpected error for {private_ip}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_with_rejects_empty_oversized_and_expired_deadlines() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let empty = resolve_with("fixture.test", 443, deadline, |_, _, _| Ok(Vec::new()))
+            .expect_err("empty records must fail");
+        assert!(matches!(
+            empty,
+            PrepareError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let too_many = resolve_with("fixture.test", 443, deadline, |_, _, _| {
+            Ok(vec![
+                "93.184.216.34".parse().unwrap();
+                MAX_RESOLVED_ADDRESSES + 1
+            ])
+        })
+        .expect_err("oversized records must fail");
+        assert!(matches!(
+            too_many,
+            PrepareError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let mut called = false;
+        let bad_name = resolve_with("bad_host.test", 443, deadline, |_, _, _| {
+            called = true;
+            Ok(vec!["93.184.216.34".parse().unwrap()])
+        })
+        .expect_err("invalid hostname must fail before lookup");
+        assert!(!called);
+        assert!(matches!(
+            bad_name,
+            PrepareError::Io(ref e) if e.kind() == io::ErrorKind::InvalidInput
+        ));
+
+        let expired = Instant::now() - Duration::from_secs(1);
+        let timed_out =
+            resolve("localhost", 443, expired).expect_err("expired deadline must timeout");
+        assert!(matches!(
+            timed_out,
+            PrepareError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn request_command_pins_resolved_addresses_without_proxy_or_redirects() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pinned = resolve_with("fixture.test", 443, deadline, |_, _, _| {
+            Ok(vec![
+                "93.184.216.34".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ])
+        })
+        .unwrap();
+        let req = Request {
+            url: Url::parse("https://fixture.test/").unwrap(),
+            pinned: Some(pinned),
+            status: NamedTempFile::new().unwrap(),
+            head: false,
+            loopback: false,
+            deadline,
+        };
+        let cmd = req
+            .command(Limits {
+                bytes: 12_000,
+                lines: 100,
+            })
+            .unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| {
+            w[0] == "--resolve" && w[1] == "fixture.test:443:93.184.216.34,[2606:4700:4700::1111]"
+        }));
+        assert!(args.windows(2).any(|w| w[0] == "--noproxy" && w[1] == "*"));
+        assert!(!args.iter().any(|arg| arg == "--location"));
+    }
+
+    #[test]
+    fn native_dns_blocks_localhost_and_literal_private_targets() {
+        for url in [
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://10.0.0.1/",
+            "https://172.16.0.1/",
+            "https://192.168.1.1/",
+            "https://169.254.169.254/",
+            "https://[::1]/",
+            "https://[fc00::1]/",
+        ] {
+            match probe(url) {
+                Err(PrepareError::Io(error)) => {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{url}");
+                    assert!(
+                        error.to_string().contains("not a public IP address"),
+                        "{url}: {error}"
+                    );
+                }
+                Err(other) => panic!("unexpected error for {url}: {other:?}"),
+                Ok(_) => panic!("accepted non-public target {url}"),
+            }
+        }
     }
 
     #[test]

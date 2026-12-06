@@ -27,7 +27,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends poppler-utils ripgrep fd-find
           sudo ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
-      - uses: myelum/ci/actions/setup-rust@07736c649d82afa5aa2e48782b46ffd8c97c1adc
+      - uses: myelum/ci/actions/setup-rust@5d853b59206784a172cc906b8ab86c4a7a4fab44
         with:
           components: rustfmt, clippy
           cache-key: engram-lens-linux-gate
@@ -53,6 +53,6 @@ jobs:
           cargo nextest run --locked --workspace --no-fail-fast
 
   hygiene:
-    uses: myelum/ci/.github/workflows/hygiene-gate.yml@07736c649d82afa5aa2e48782b46ffd8c97c1adc
+    uses: myelum/ci/.github/workflows/hygiene-gate.yml@5d853b59206784a172cc906b8ab86c4a7a4fab44
     with:
       check-plans: true

@@ -3,6 +3,7 @@
 mod capture;
 mod check;
 mod cli;
+mod doctor;
 mod http;
 mod pdf;
 mod read;
@@ -76,6 +77,11 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
     let timeout = Duration::from_millis(timeout_ms);
     let started = Instant::now();
     let deadline = started + timeout;
+    if let Action::Doctor(args) = &cli.action {
+        let report = doctor::run(args);
+        write_all_stdout(report.as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Action::Read(args) = &cli.action {
         let output = read::run(args, limits, deadline)?;
         emit_stdout(&output, diag)?;
@@ -199,16 +205,16 @@ fn exit_code(status: ExitStatus) -> ExitCode {
     )
 }
 
-fn emit_stdout(capture: &Capture, diag: &mut Diagnostics) -> io::Result<()> {
+fn write_all_stdout(data: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    match stdout
-        .write_all(&capture.data)
-        .and_then(|()| stdout.flush())
-    {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => return Err(error),
-        _ => {}
+    match stdout.write_all(data).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+        _ => Ok(()),
     }
-    drop(stdout);
+}
+
+fn emit_stdout(capture: &Capture, diag: &mut Diagnostics) -> io::Result<()> {
+    write_all_stdout(&capture.data)?;
     if capture.truncated {
         diag.line(format_args!(
             "engram-lens: stdout truncated; kept {} bytes",

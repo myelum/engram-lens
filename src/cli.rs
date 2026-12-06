@@ -1,12 +1,14 @@
 //! Typed arguments and explicit backend commands for inspection and Cargo checks.
 
 use crate::{
+    doctor::{self, AST_GREP_CANDIDATES, DoctorArgs, FD_CANDIDATES, JSON_CANDIDATES},
     http::HttpProbe,
     pdf::{self, PdfText},
     read::ReadArgs,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use std::{
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
     process::Command,
@@ -33,9 +35,11 @@ pub(crate) struct Cli {
 pub(crate) enum Action {
     /// Search text with ripgrep; defaults to the current directory.
     Search(Search),
+    /// Check backend tool availability, fallbacks, and OS capabilities.
+    Doctor(DoctorArgs),
     /// Read numbered line ranges from one or more regular files.
     Read(ReadArgs),
-    /// Find paths with fd; defaults to all visible paths below the current directory.
+    /// Find paths with fd (or fdfind); defaults to all visible paths below the current directory.
     Files(Files),
     /// Show a bounded directory tree with eza.
     Tree {
@@ -52,7 +56,7 @@ pub(crate) enum Action {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Search source structure with ast-grep (no rewriting).
+    /// Search source structure with ast-grep (or sg; no rewriting).
     Ast {
         #[arg(long)]
         lang: String,
@@ -60,7 +64,7 @@ pub(crate) enum Action {
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Select JSON values with jaq; reads stdin if no file is supplied.
+    /// Select JSON values with jaq (or jq); reads stdin if no file is supplied.
     Json {
         #[arg(short, long)]
         raw: bool,
@@ -263,7 +267,7 @@ impl Action {
                 pattern,
                 path,
             } => at_path(
-                "ast-grep",
+                doctor::resolve_backend(AST_GREP_CANDIDATES),
                 &[
                     "run",
                     "--custom-languages=ignore",
@@ -279,7 +283,7 @@ impl Action {
                 filter,
                 path,
             } => {
-                let mut cmd = Command::new("jaq");
+                let mut cmd = Command::new(doctor::resolve_backend(JSON_CANDIDATES));
                 cmd.args(["--monochrome-output", "--compact-output"]);
                 if *raw {
                     cmd.arg("--raw-output");
@@ -322,7 +326,7 @@ impl Action {
             Self::RunCheck { recipe, path } => recipe.command(path)?,
             Self::PdfInfo { path } => pdf::info(path)?,
             Self::PdfText(args) => args.command()?,
-            Self::Read(_) | Self::HttpProbe(_) => {
+            Self::Read(_) | Self::HttpProbe(_) | Self::Doctor(_) => {
                 return Err(io::Error::other("action requires specialized preparation"));
             }
         };
@@ -330,7 +334,7 @@ impl Action {
     }
 }
 
-fn at_path(bin: &str, flags: &[&str], path: &Path) -> Command {
+fn at_path(bin: impl AsRef<OsStr>, flags: &[&str], path: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.args(flags).arg("--").arg(path);
     cmd
@@ -384,7 +388,7 @@ impl Search {
 
 impl Files {
     fn command(&self) -> io::Result<Command> {
-        let mut cmd = Command::new("fd");
+        let mut cmd = Command::new(doctor::resolve_backend(FD_CANDIDATES));
         cmd.args(["--color=never", "--no-follow"]);
         for (on, flag) in [
             (self.glob, "--glob"),

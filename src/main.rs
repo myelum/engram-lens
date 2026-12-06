@@ -1,4 +1,4 @@
-//! Finrod: bounded project inspection and explicit local Cargo checks.
+//! engram-lens: bounded project inspection and explicit local Cargo checks.
 
 mod capture;
 mod check;
@@ -21,7 +21,7 @@ fn main() -> ExitCode {
     match run(Cli::parse(), &mut diag) {
         Ok(code) => code,
         Err(error) => {
-            diag.line(format_args!("finrod: {error}"));
+            diag.line(format_args!("engram-lens: {error}"));
             ExitCode::from(if error.kind() == io::ErrorKind::TimedOut {
                 124
             } else {
@@ -31,7 +31,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Best-effort stderr writer that frames `finrod:` notices on their own line
+/// Best-effort stderr writer that frames `engram-lens:` notices on their own line
 /// and never lets a closed/broken stderr overwrite the backend exit status.
 struct Diagnostics {
     needs_newline: bool,
@@ -92,13 +92,15 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
         Action::HttpProbe(args) => match http::Request::prepare(args, deadline) {
             Ok(request) => Some(request),
             Err(http::PrepareError::MissingBackend(backend)) => {
-                diag.line(format_args!("finrod: backend {backend} is not on PATH"));
+                diag.line(format_args!(
+                    "engram-lens: backend {backend} is not on PATH"
+                ));
                 return Ok(ExitCode::from(127));
             }
             #[cfg(target_os = "linux")]
             Err(http::PrepareError::Cancelled { backend, code }) => {
                 diag.line(format_args!(
-                    "finrod: {backend} cancelled in {} ms",
+                    "engram-lens: {backend} cancelled in {} ms",
                     started.elapsed().as_millis()
                 ));
                 return Ok(ExitCode::from(code));
@@ -128,7 +130,7 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
     let mut output = match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             diag.line(format_args!(
-                "finrod: backend {} is not on PATH",
+                "engram-lens: backend {} is not on PATH",
                 cmd.get_program().to_string_lossy()
             ));
             return Ok(ExitCode::from(127));
@@ -148,7 +150,7 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
             ));
         }
         let status = status.map_or_else(|| "none".to_owned(), |code| code.to_string());
-        diag.line(format_args!("finrod: http_status={status}"));
+        diag.line(format_args!("engram-lens: http_status={status}"));
     }
     match output.end {
         End::Exited(status) => {
@@ -157,7 +159,7 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
                     .code()
                     .map_or_else(|| status.to_string(), |code| format!("exit {code}"));
                 diag.line(format_args!(
-                    "finrod: Cargo check finished: {outcome} in {} ms",
+                    "engram-lens: Cargo check finished: {outcome} in {} ms",
                     run_started.elapsed().as_millis()
                 ));
             }
@@ -173,7 +175,7 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
         #[cfg(target_os = "linux")]
         End::Cancelled(code) => {
             diag.line(format_args!(
-                "finrod: {} cancelled in {} ms",
+                "engram-lens: {} cancelled in {} ms",
                 cmd.get_program().to_string_lossy(),
                 run_started.elapsed().as_millis()
             ));
@@ -209,7 +211,7 @@ fn emit_stdout(capture: &Capture, diag: &mut Diagnostics) -> io::Result<()> {
     drop(stdout);
     if capture.truncated {
         diag.line(format_args!(
-            "finrod: stdout truncated; kept {} bytes",
+            "engram-lens: stdout truncated; kept {} bytes",
             capture.data.len()
         ));
     }
@@ -220,7 +222,7 @@ fn emit_stderr(capture: &Capture, diag: &mut Diagnostics) {
     diag.write_stderr(capture);
     if capture.truncated {
         diag.line(format_args!(
-            "finrod: stderr truncated; kept {} bytes",
+            "engram-lens: stderr truncated; kept {} bytes",
             capture.data.len()
         ));
     }

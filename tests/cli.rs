@@ -4,8 +4,8 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
-fn finrod() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_finrod"))
+fn engram_lens() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_engram-lens"))
 }
 
 fn fixture() -> tempfile::TempDir {
@@ -31,7 +31,7 @@ fn stdout(output: &Output) -> String {
 fn search_distinguishes_hit_no_hit_and_backend_error() {
     let dir = fixture();
     for (pattern, code) in [("needle", 0), ("absent", 1), ("[", 2)] {
-        let output = finrod()
+        let output = engram_lens()
             .args(["search", pattern])
             .arg(dir.path())
             .output()
@@ -42,7 +42,7 @@ fn search_distinguishes_hit_no_hit_and_backend_error() {
 
 #[test]
 fn search_supports_stdin_and_a_literal_that_starts_with_dash() {
-    let mut child = finrod()
+    let mut child = engram_lens()
         .args(["search", "--stdin", "--fixed", "--", "--hello"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -65,7 +65,7 @@ fn read_uses_inclusive_numbered_ranges_and_preserves_a_missing_final_newline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("range.txt");
     fs::write(&path, "zero\r\none\r\ntwo").unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .args(["read", "--from", "2", "--to", "3"])
         .arg(path)
         .output()
@@ -80,7 +80,7 @@ fn read_caps_huge_lines_without_reading_to_a_newline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.txt");
     fs::write(&path, vec![b'x'; 2_000_000]).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .args(["--max-bytes", "20", "read"])
         .arg(path)
         .output()
@@ -94,7 +94,7 @@ fn read_caps_huge_lines_without_reading_to_a_newline() {
 fn capture_marks_only_output_above_the_line_limit() {
     let dir = fixture();
     for limit in [1, 2, 3] {
-        let output = finrod()
+        let output = engram_lens()
             .args(["--max-lines", &limit.to_string(), "search", "needle"])
             .arg(dir.path())
             .output()
@@ -111,7 +111,7 @@ fn capture_marks_only_output_above_the_line_limit() {
 #[test]
 fn files_are_not_searched_when_the_directory_does_not_exist() {
     let dir = fixture();
-    let output = finrod()
+    let output = engram_lens()
         .args(["files", "one"])
         .arg(dir.path().join("missing"))
         .output()
@@ -122,7 +122,7 @@ fn files_are_not_searched_when_the_directory_does_not_exist() {
 #[test]
 fn files_returns_matching_paths() {
     let dir = fixture();
-    let output = finrod()
+    let output = engram_lens()
         .args(["files", "one"])
         .arg(dir.path())
         .output()
@@ -137,7 +137,7 @@ fn json_selects_fields_without_printing_the_rest() {
     let dir = fixture();
     let path = dir.path().join("data.json");
     fs::write(&path, r#"{"selected":42,"unused":"not selected"}"#).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .args(["json", ".selected"])
         .arg(path)
         .output()
@@ -151,7 +151,7 @@ fn replace_preview_does_not_change_the_source_file() {
     let dir = fixture();
     let path = dir.path().join("one.txt");
     let original = fs::read(&path).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .args(["replace-preview", "--fixed", "needle", "replacement"])
         .arg(&path)
         .output()
@@ -167,9 +167,19 @@ fn structural_diff_keeps_difftastic_difference_exit_code() {
     let old = dir.path().join("script.rs");
     let new = dir.path().join("new.rs");
     fs::write(&new, "fn demo() { println!(\"different\"); }\n").unwrap();
-    let same = finrod().arg("diff").arg(&old).arg(&old).output().unwrap();
+    let same = engram_lens()
+        .arg("diff")
+        .arg(&old)
+        .arg(&old)
+        .output()
+        .unwrap();
     assert!(same.status.success());
-    let changed = finrod().arg("diff").arg(old).arg(new).output().unwrap();
+    let changed = engram_lens()
+        .arg("diff")
+        .arg(old)
+        .arg(new)
+        .output()
+        .unwrap();
     assert_eq!(changed.status.code(), Some(1));
     assert!(stdout(&changed).contains("different"));
 }
@@ -187,7 +197,7 @@ fn timeout_handles_a_backend_writing_on_both_pipes() {
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .env("PATH", dir.path())
         .args(["--timeout-ms", "500", "--max-bytes", "128", "search", "x"])
         .output()

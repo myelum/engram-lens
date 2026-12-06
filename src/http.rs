@@ -104,7 +104,7 @@ impl Request {
             })
             .ok_or_else(|| invalid("temporary path is unsupported by curl write-out"))?;
         let time = remaining(self.deadline)?;
-        // Give curl slight slack above Finrod's supervisor deadline so expiry consistently exits 124
+        // Give curl slight slack above engram-lens's supervisor deadline so expiry consistently exits 124
         // while still preserving any genuine pre-deadline curl exit code (including 28).
         let curl_max_time = time.saturating_add(Duration::from_secs(1));
         let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -479,7 +479,7 @@ mod tests {
     #[test]
     fn absent_resolver_reports_not_found() {
         let error = resolve_with(
-            "finrod-absent-resolver",
+            "engram-lens-absent-resolver",
             "example.com",
             443,
             Instant::now() + Duration::from_secs(5),

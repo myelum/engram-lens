@@ -110,34 +110,45 @@ pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
 
 fn classify_gha_exit_code(t: &str) -> Option<AnchorMatch> {
     const PREFIX: &str = "Process completed with exit code ";
-    let pos = t.find(PREFIX)?;
-    let prefix_end = pos + PREFIX.len();
-    let after = &t[prefix_end..];
-    let trimmed = after.trim_start();
-    if trimmed.is_empty() {
-        return None;
+    let mut offset = 0;
+    while let Some(rel) = t[offset..].find(PREFIX) {
+        let pos = offset + rel;
+        let prefix_end = pos + PREFIX.len();
+        offset = prefix_end;
+        let trimmed = t[prefix_end..].trim_start();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let code_start = t.len() - trimmed.len();
+        let bytes = trimmed.as_bytes();
+        let sign_len = usize::from(matches!(bytes[0], b'-' | b'+'));
+        let digits_len = bytes[sign_len..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            continue;
+        }
+        let digits = &trimmed[sign_len..sign_len + digits_len];
+        if !digits.bytes().any(|b| b != b'0') {
+            continue;
+        }
+        let after_digits = &trimmed[sign_len + digits_len..];
+        let (dot_len, rest) = match after_digits.strip_prefix('.') {
+            Some(r) => (1, r),
+            None => (0, after_digits),
+        };
+        if rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            continue;
+        }
+        let code_len = sign_len + digits_len + dot_len;
+        return Some(AnchorMatch::two_part(
+            "gha_error",
+            pos..prefix_end,
+            code_start..code_start + code_len,
+        ));
     }
-    let code_start = t.len() - trimmed.len();
-    let bytes = trimmed.as_bytes();
-    let sign_len = usize::from(bytes[0] == b'-');
-    let digits_len = bytes[sign_len..]
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if digits_len == 0 {
-        return None;
-    }
-    let digits = &trimmed[sign_len..sign_len + digits_len];
-    if sign_len == 0 && digits.bytes().all(|b| b == b'0') {
-        return None;
-    }
-    let dot_len = usize::from(bytes.get(sign_len + digits_len) == Some(&b'.'));
-    let code_len = sign_len + digits_len + dot_len;
-    Some(AnchorMatch::two_part(
-        "gha_error",
-        pos..prefix_end,
-        code_start..code_start + code_len,
-    ))
+    None
 }
 
 fn match_prefix_any(t: &str, kind: &'static str, prefixes: &[&str]) -> Option<AnchorMatch> {
@@ -269,22 +280,37 @@ fn find_signal_token_span(t: &str) -> Option<Range<usize>> {
     None
 }
 
+fn has_valid_code_boundary(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => chars
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';')),
+        Some(c) => c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | ':'),
+    }
+}
+
 fn find_nonzero_exit_status_span(t: &str) -> Option<Range<usize>> {
     for prefix in ["exit status: ", "exit status ", "exit code: ", "exit code "] {
         let mut offset = 0;
         while let Some(rel) = t[offset..].find(prefix) {
             let pos = offset + rel;
-            let digits_start = pos + prefix.len();
-            let digits_len = t[digits_start..]
-                .bytes()
-                .take_while(u8::is_ascii_digit)
+            let code_start = pos + prefix.len();
+            let after = &t[code_start..];
+            let bytes = after.as_bytes();
+            let sign_len = usize::from(bytes.first().is_some_and(|b| matches!(b, b'-' | b'+')));
+            let digits_len = bytes[sign_len..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
                 .count();
-            if let Ok(code) = t[digits_start..digits_start + digits_len].parse::<u64>()
-                && code != 0
+            let digits = &after[sign_len..sign_len + digits_len];
+            let rest = &after[sign_len + digits_len..];
+            if digits_len > 0 && digits.bytes().any(|b| b != b'0') && has_valid_code_boundary(rest)
             {
-                return Some(pos..digits_start + digits_len);
+                return Some(pos..code_start + sign_len + digits_len);
             }
-            offset = digits_start;
+            offset = code_start;
         }
     }
     None
@@ -300,8 +326,10 @@ fn find_nonzero_os_error_span(t: &str) -> Option<Range<usize>> {
             .bytes()
             .take_while(u8::is_ascii_digit)
             .count();
+        let rest = &t[digits_start + digits_len..];
         if let Ok(code) = t[digits_start..digits_start + digits_len].parse::<u64>()
             && code != 0
+            && has_valid_code_boundary(rest)
         {
             return Some(pos..digits_start + digits_len);
         }

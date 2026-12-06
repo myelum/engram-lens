@@ -79,20 +79,18 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
             && !seg.malformed_escape
             && is_noise_line(&seg.text);
         if !ignorable_noise {
-            if kept.last() != Some(&seg) {
-                if is_anchor {
-                    if anchor_count < MAX_CR_ANCHOR_SEGMENTS {
-                        anchor_count += 1;
-                        kept.push(seg.clone());
-                    } else {
-                        cr_segments_clipped = true;
-                    }
-                } else if non_noise_count < MAX_CR_NON_NOISE_SEGMENTS {
-                    non_noise_count += 1;
+            if is_anchor {
+                if anchor_count < MAX_CR_ANCHOR_SEGMENTS {
+                    anchor_count += 1;
                     kept.push(seg.clone());
                 } else {
                     cr_segments_clipped = true;
                 }
+            } else if non_noise_count < MAX_CR_NON_NOISE_SEGMENTS {
+                non_noise_count += 1;
+                kept.push(seg.clone());
+            } else {
+                cr_segments_clipped = true;
             }
             last_non_empty = Some((seg, false));
         } else {
@@ -100,7 +98,7 @@ pub(crate) fn clean_line_segments(raw: &str) -> CleanLines {
         }
     }
     if let Some((last, was_ignorable_noise)) = last_non_empty {
-        if was_ignorable_noise && kept.last() != Some(&last) {
+        if was_ignorable_noise {
             kept.push(last);
         }
     } else {
@@ -125,9 +123,15 @@ pub(crate) fn clean_single_segment(raw: &str) -> CleanLine {
     clean_segment(raw)
 }
 
+/// Return true if `s` contains any Unicode control char (C0, DEL, or C1) other than `\t`, `\r`, `\n`.
+pub(crate) fn has_disallowed_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
+
 fn clean_segment(segment: &str) -> CleanLine {
     let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = String::with_capacity(segment.len());
     let mut had_ansi = false;
     let mut malformed_escape = false;
     let mut stripped_control = false;
@@ -140,17 +144,18 @@ fn clean_segment(segment: &str) -> CleanLine {
             i = next_i;
             continue;
         }
-        let b = bytes[i];
-        if (b < 0x20 && b != b'\t') || b == 0x7f {
+        let Some(ch) = segment[i..].chars().next() else {
+            break;
+        };
+        if ch.is_control() && ch != '\t' {
             stripped_control = true;
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
-        out.push(b);
-        i += 1;
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    let stripped = String::from_utf8_lossy(&out);
-    let no_ts = strip_gha_timestamp(&stripped);
+    let no_ts = strip_gha_timestamp(&out);
     CleanLine {
         text: no_ts.to_owned(),
         had_ansi,
@@ -177,32 +182,36 @@ fn skip_escape(bytes: &[u8], start: usize) -> (usize, bool) {
     }
 }
 
+pub(crate) fn is_csi_final(b: u8) -> bool {
+    matches!(
+        b,
+        b'm' | b'K' | b'J' | b'H' | b'f' | b'A'
+            ..=b'G'
+                | b'S'
+                | b'T'
+                | b'h'
+                | b'l'
+                | b's'
+                | b'u'
+                | b'n'
+                | b'r'
+                | b'q'
+                | b'c'
+                | b'd'
+                | b'P'
+                | b'X'
+                | b'@'
+                | b'L'
+                | b'M'
+    )
+}
+
 fn skip_csi(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut j = start + 2;
     let limit = (start + 64).min(bytes.len());
     while j < limit {
         let b = bytes[j];
-        if matches!(
-            b,
-            b'm' | b'K' | b'J' | b'H' | b'f' | b'A'
-                ..=b'G'
-                    | b'S'
-                    | b'T'
-                    | b'h'
-                    | b'l'
-                    | b's'
-                    | b'u'
-                    | b'n'
-                    | b'r'
-                    | b'q'
-                    | b'c'
-                    | b'd'
-                    | b'P'
-                    | b'X'
-                    | b'@'
-                    | b'L'
-                    | b'M'
-        ) {
+        if is_csi_final(b) {
             return (j + 1, false);
         }
         if !(0x20..=0x3F).contains(&b) {
@@ -223,7 +232,13 @@ fn skip_osc(bytes: &[u8], start: usize) -> (usize, bool) {
         if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
             return (j + 2, false);
         }
-        if bytes[j] < 0x20 || bytes[j] == 0x7f {
+        if bytes[j] < 0x20
+            || bytes[j] == 0x7f
+            || (bytes[j] == 0xC2
+                && bytes
+                    .get(j + 1)
+                    .is_some_and(|&n| (0x80..=0x9F).contains(&n)))
+        {
             return (start + 2, true);
         }
         j += 1;
@@ -231,9 +246,18 @@ fn skip_osc(bytes: &[u8], start: usize) -> (usize, bool) {
     (start + 2, true)
 }
 
+fn parse_2_digits(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() == 2 && bytes[0].is_ascii_digit() && bytes[1].is_ascii_digit() {
+        Some((bytes[0] - b'0') * 10 + (bytes[1] - b'0'))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
     let bytes = line.as_bytes();
     if bytes.len() < 21
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
         || bytes[4] != b'-'
         || bytes[7] != b'-'
         || bytes[10] != b'T'
@@ -242,14 +266,40 @@ pub(crate) fn strip_gha_timestamp(line: &str) -> &str {
     {
         return line;
     }
-    let Some(z_pos) = bytes[19..bytes.len().min(36)]
-        .iter()
-        .position(|&b| b == b'Z')
-    else {
+    let (Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse_2_digits(&bytes[5..7]),
+        parse_2_digits(&bytes[8..10]),
+        parse_2_digits(&bytes[11..13]),
+        parse_2_digits(&bytes[14..16]),
+        parse_2_digits(&bytes[17..19]),
+    ) else {
         return line;
     };
-    let after_z = 19 + z_pos + 1;
-    if bytes.get(after_z) == Some(&b' ') {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return line,
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return line;
+    }
+    let after_z = if bytes[19] == b'Z' {
+        20
+    } else if bytes[19] == b'.' {
+        let frac = bytes[20..]
+            .iter()
+            .take(10)
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if !(1..=9).contains(&frac) || bytes.get(20 + frac) != Some(&b'Z') {
+            return line;
+        }
+        20 + frac + 1
+    } else {
+        return line;
+    };
+    if matches!(bytes.get(after_z), Some(b' ' | b'\t')) {
         &line[after_z + 1..]
     } else {
         line

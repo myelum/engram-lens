@@ -2,7 +2,7 @@
 
 use super::{
     FailureHints,
-    ansi::clean_single_segment,
+    ansi::{clean_single_segment, has_disallowed_control},
     envelope::truncate_utf8,
     hints::cap_field,
     json_parse::{JsonValue, parse_json},
@@ -100,10 +100,16 @@ impl CargoJsonTracker {
         let Some(JsonValue::Object(obj)) = parse_json(strict_str) else {
             return self.mark_malformed();
         };
+        let has_ctrl = obj
+            .iter()
+            .any(|(k, v)| has_disallowed_control(k) || v.has_disallowed_control());
+        if has_ctrl {
+            self.saw_control_or_bad_escape = true;
+        }
         let Some(reason) = obj.get("reason").and_then(JsonValue::as_str) else {
             return self.mark_malformed();
         };
-        match reason {
+        let res = match reason {
             "compiler-artifact" | "build-script-executed" => {
                 self.saw_cargo_json = true;
                 self.terminal_build = TerminalBuild::None;
@@ -112,6 +118,11 @@ impl CargoJsonTracker {
             "build-finished" => self.handle_build_finished(&obj),
             "compiler-message" => self.handle_compiler_message(line_no, &obj),
             _ => self.mark_malformed(),
+        };
+        if has_ctrl && matches!(res, CargoLineResult::BenignJson) {
+            self.mark_malformed()
+        } else {
+            res
         }
     }
 
@@ -428,9 +439,6 @@ fn extract_compiler_message(
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_owned();
-    let msg_has_ctrl = raw_msg
-        .bytes()
-        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f);
     let display_msg = if raw_msg.is_empty() {
         "compiler error"
     } else {
@@ -454,7 +462,7 @@ fn extract_compiler_message(
         summary_text,
         rendered_truncated,
         field_clipped,
-        bad_input: bad_input || msg_has_ctrl,
+        bad_input,
     }
 }
 

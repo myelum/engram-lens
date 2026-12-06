@@ -1561,3 +1561,241 @@ fn ci_slice_r8_all_seven_regression_cases() {
         "{s400}"
     );
 }
+
+#[test]
+fn ci_slice_r9_all_six_regression_cases() {
+    // R9 P0-1: Strict RFC 3339 timestamp validation prevents arbitrary text from being stripped.
+    for bad_ts in [
+        "disk-cr-asThh:mm:ssZ EXIT_CODE=0\n",
+        "2026-13-01T00:00:00Z EXIT_CODE=0\n",
+        "2026-02-30T00:00:00Z EXIT_CODE=0\n",
+        "2026-12-06T24:00:00Z EXIT_CODE=0\n",
+        "2026-12-06T12:34:56.badZ EXIT_CODE=0\n",
+        "2026-12-06T12:34:56.1234567890Z EXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_ts.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{bad_ts:?}: {s}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_ts:?}: {s}");
+    }
+    for ok_ts in [
+        "2026-12-06T12:34:56Z EXIT_CODE=0\n",
+        "2026-12-06T12:34:56.1234567Z EXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], ok_ts.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "true", "{ok_ts:?}: {s}");
+        assert_eq!(jq_eval(&s, ".outcome"), "clean", "{ok_ts:?}: {s}");
+    }
+
+    // R9 P0-2: Unicode C1 controls (including \u{0085} NEL and C1 inside OSC) block clean/empty.
+    for c1_sample in [
+        "\u{0085}EXIT_CODE=0\n",
+        "\u{009b}EXIT_CODE=0\n",
+        "\x1b]0;title\u{0085}\x07EXIT_CODE=0\n",
+        "\u{0085}\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], c1_sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{c1_sample:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{c1_sample:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "empty", "{c1_sample:?}");
+    }
+
+    // R9 P0-3: Decoded control chars in ANY Cargo JSON string block clean & error short-circuits.
+    let warn_nul_clean = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"benign\",\"rendered\":\"warning: benign\\u0000\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n"
+    );
+    let warn_c1_clean = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"benign\",\"rendered\":\"warning: benign\\u0085\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n"
+    );
+    let bf_extra_nul = "{\"reason\":\"build-finished\",\"success\":true,\"note\":\"\\u0000\"}\n";
+    for payload in [warn_nul_clean, warn_c1_clean, bf_extra_nul] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], payload.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{s}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{s}");
+    }
+    let warn_nul_then_err = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"benign\",\"rendered\":\"warning: benign\\u0000\\n\"}}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: bad\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    let code_nul_err = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\\u0000\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: bad\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    let span_nul_err = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"bad\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib\\u0000.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: bad\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n"
+    );
+    for payload in [warn_nul_then_err, code_nul_err, span_nul_err] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], payload.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{s}");
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{s}");
+    }
+
+    // R9 P1-4: Unicode whitespace (\u{00a0}) after 6000 spaces & long embedded two-part anchors.
+    let mut gha_nbsp = vec![b'x'; 16_384];
+    gha_nbsp.push(b'\r');
+    gha_nbsp.extend_from_slice(&vec![b'x'; 300]);
+    gha_nbsp.extend_from_slice(b"Process completed with exit code ");
+    gha_nbsp.extend_from_slice(&vec![b' '; 6_000]);
+    gha_nbsp.extend_from_slice("\u{00a0}".as_bytes());
+    gha_nbsp.extend_from_slice(b"1.\n");
+    let out_nbsp = run_stdin(&["ci-slice", "--format", "ir"], &gha_nbsp);
+    let snbsp = String::from_utf8(out_nbsp.stdout).unwrap();
+    assert_eq!(jq_eval(&snbsp, ".outcome"), "failure", "{snbsp}");
+    assert_eq!(jq_eval(&snbsp, ".anchors[0].kind"), "gha_error", "{snbsp}");
+    assert!(
+        jq_eval(&snbsp, ".window").contains("Process completed with exit code 1."),
+        "{snbsp}"
+    );
+
+    for (label, head, tail, expected_kind) in [
+        (
+            "test",
+            b"test foo".as_slice(),
+            b" ... FAILED\n".as_slice(),
+            "test_failure",
+        ),
+        (
+            "panic",
+            b"thread 'worker'",
+            b" panicked at src/lib.rs:9:1\n",
+            "rust_panic",
+        ),
+        ("summary", b"Summary [1s] ", b" 2 failed\n", "test_failure"),
+        (
+            "pytest",
+            b"tests/a.py::case",
+            b" FAILED [100%]\n",
+            "test_failure",
+        ),
+    ] {
+        let mut buf = vec![b'x'; 16_384];
+        buf.push(b'\r');
+        buf.extend_from_slice(&vec![b'x'; 300]);
+        buf.extend_from_slice(head);
+        buf.extend_from_slice(&vec![b'x'; 6_000]);
+        buf.extend_from_slice(tail);
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &buf);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            expected_kind,
+            "{label}: {s}"
+        );
+    }
+
+    // R9 P1-5: Exit-code validation rejects -0., 1BAD, 1foo, 1.BAD and preserves 000...001. (both paths).
+    for bad_code in ["-0.", "0.", "+0.", "-000", "1BAD", "1foo", "1.BAD", "1.2"] {
+        let plain = format!("Process completed with exit code {bad_code}\n");
+        let out_p = run_stdin(&["ci-slice", "--format", "ir"], plain.as_bytes());
+        let sp = String::from_utf8(out_p.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&sp, ".anchors | length"),
+            "0",
+            "plain {bad_code}: {sp}"
+        );
+        assert_ne!(
+            jq_eval(&sp, ".outcome"),
+            "failure",
+            "plain {bad_code}: {sp}"
+        );
+
+        let mut ov = vec![b'x'; 16_384];
+        ov.extend_from_slice(b"\rProcess completed with exit code ");
+        ov.extend_from_slice(&vec![b' '; 6_000]);
+        ov.extend_from_slice(bad_code.as_bytes());
+        ov.push(b'\n');
+        let out_o = run_stdin(&["ci-slice", "--format", "ir"], &ov);
+        let so = String::from_utf8(out_o.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&so, ".anchors | length"),
+            "0",
+            "overflow {bad_code}: {so}"
+        );
+        assert_eq!(
+            jq_eval(&so, ".outcome"),
+            "unknown",
+            "overflow {bad_code}: {so}"
+        );
+    }
+
+    let leading_zeros = "0000000000000000000000001.";
+    let plain_lz = format!("Process completed with exit code {leading_zeros}\n");
+    let out_plz = run_stdin(&["ci-slice", "--format", "ir"], plain_lz.as_bytes());
+    let splz = String::from_utf8(out_plz.stdout).unwrap();
+    assert_eq!(jq_eval(&splz, ".outcome"), "failure", "{splz}");
+    assert_eq!(jq_eval(&splz, ".anchors[0].kind"), "gha_error", "{splz}");
+
+    let mut ov_lz = vec![b'x'; 16_384];
+    ov_lz.extend_from_slice(b"\rProcess completed with exit code ");
+    ov_lz.extend_from_slice(&vec![b' '; 6_000]);
+    ov_lz.extend_from_slice(leading_zeros.as_bytes());
+    ov_lz.push(b'\n');
+    let out_olz = run_stdin(&["ci-slice", "--format", "ir"], &ov_lz);
+    let solz = String::from_utf8(out_olz.stdout).unwrap();
+    assert_eq!(jq_eval(&solz, ".outcome"), "failure", "{solz}");
+    assert_eq!(jq_eval(&solz, ".anchors[0].kind"), "gha_error", "{solz}");
+    assert_eq!(jq_eval(&solz, ".anchors | length"), "1", "{solz}");
+    assert_eq!(
+        jq_eval(&solz, ".anchors[0].text"),
+        "Process completed with exit code 0000000000000000000000001.",
+        "{solz}"
+    );
+
+    // >32 digits with leading zeros or significant overflow never fabricate zeroes or silently shorten.
+    let mut ov_40z = vec![b'x'; 16_384];
+    ov_40z.extend_from_slice(b"\rProcess completed with exit code ");
+    ov_40z.extend_from_slice(&vec![b' '; 6_000]);
+    ov_40z.extend_from_slice(&[b'0'; 40]);
+    ov_40z.extend_from_slice(b"1.\n");
+    let out_40z = run_stdin(&["ci-slice", "--format", "ir"], &ov_40z);
+    let s40z = String::from_utf8(out_40z.stdout).unwrap();
+    assert_eq!(jq_eval(&s40z, ".outcome"), "failure", "{s40z}");
+    assert_eq!(jq_eval(&s40z, ".anchors[0].kind"), "gha_error", "{s40z}");
+    assert!(jq_eval(&s40z, ".anchors[0].text").contains("1."), "{s40z}");
+
+    // Chunk-boundary split inside `1BAD` (`1` at byte 6143 of segment, `BAD` in next chunk) never emits.
+    let mut ov_split = vec![b'x'; 16_384];
+    ov_split.extend_from_slice(b"\rProcess completed with exit code ");
+    ov_split.extend_from_slice(&vec![b' '; 6_110]);
+    ov_split.extend_from_slice(b"1BAD\n");
+    let out_sp = run_stdin(&["ci-slice", "--format", "ir"], &ov_split);
+    let ssp = String::from_utf8(out_sp.stdout).unwrap();
+    assert_eq!(jq_eval(&ssp, ".anchors | length"), "0", "{ssp}");
+    assert_eq!(jq_eval(&ssp, ".outcome"), "unknown", "{ssp}");
+
+    // R9 P1-6: Equal CR segments are NEVER silently deduplicated.
+    let dup_unexp = b"first unexpected\rfirst unexpected\rerror: final\n";
+    let out_du = run_stdin(&["ci-slice", "--format", "ir"], dup_unexp);
+    let sdu = String::from_utf8(out_du.stdout).unwrap();
+    assert_eq!(
+        jq_eval(&sdu, ".window"),
+        "first unexpected\nfirst unexpected\nerror: final",
+        "{sdu}"
+    );
+    assert_eq!(jq_eval(&sdu, ".stats.truncated"), "false", "{sdu}");
+
+    let dup_err = b"error: same\rerror: same\n";
+    let out_de = run_stdin(&["ci-slice", "--format", "ir"], dup_err);
+    let sde = String::from_utf8(out_de.stdout).unwrap();
+    assert_eq!(jq_eval(&sde, ".anchors | length"), "2", "{sde}");
+    assert_eq!(
+        jq_eval(&sde, ".window"),
+        "error: same\nerror: same",
+        "{sde}"
+    );
+    assert_eq!(jq_eval(&sde, ".stats.truncated"), "false", "{sde}");
+}

@@ -9,7 +9,8 @@ use super::{
     detect::{AnchorMatch, EXCEPTIONS, classify_anchor_match},
     envelope::truncate_utf8,
     overflow_stream::{
-        EscFilter, GhaExitMatcher, harvest_two_part_truncated, seg_prefix_is_warning,
+        EscFilter, GhaExitMatcher, TwoPartTracker, harvest_two_part_truncated,
+        seg_prefix_is_warning,
     },
 };
 
@@ -37,11 +38,10 @@ pub(crate) struct OverflowFinish {
 
 #[derive(Default)]
 pub(crate) struct OverflowTracker {
-    seg_prefix: Vec<u8>,
+    seg_prefix: String,
     seg_tail: Vec<u8>,
     seg_truncated: bool,
-    saw_double_colon: bool,
-    prev_colon: bool,
+    two_part: TwoPartTracker,
     esc: EscFilter,
     gha: GhaExitMatcher,
     anchors: Vec<HarvestedAnchor>,
@@ -104,8 +104,7 @@ impl OverflowTracker {
         self.seg_prefix.clear();
         self.seg_tail.clear();
         self.seg_truncated = false;
-        self.saw_double_colon = false;
-        self.prev_colon = false;
+        self.two_part.reset();
         self.esc.reset_segment();
         self.gha.reset();
     }
@@ -122,25 +121,17 @@ impl OverflowTracker {
     fn feed_stream_bytes(&mut self, bytes: &[u8], emit: bool) {
         for &b in bytes {
             let seg_prefix = &mut self.seg_prefix;
-            let saw_cc = &mut self.saw_double_colon;
-            let prev_c = &mut self.prev_colon;
+            let two_part = &mut self.two_part;
             let gha = &mut self.gha;
             let anchors = &mut self.anchors;
-            self.esc.feed_byte(b, |clean_b| {
-                if seg_prefix.len() < OVERFLOW_SEG_PREFIX_BYTES
-                    && (!seg_prefix.is_empty() || !matches!(clean_b, b' ' | b'\t'))
+            self.esc.feed_byte(b, |ch| {
+                if seg_prefix.len() + ch.len_utf8() <= OVERFLOW_SEG_PREFIX_BYTES
+                    && (!seg_prefix.is_empty() || !ch.is_whitespace())
                 {
-                    seg_prefix.push(clean_b);
+                    seg_prefix.push(ch);
                 }
-                if clean_b == b':' {
-                    if *prev_c {
-                        *saw_cc = true;
-                    }
-                    *prev_c = true;
-                } else {
-                    *prev_c = false;
-                }
-                if let Some(text) = gha.feed_byte(clean_b)
+                two_part.feed_char(ch);
+                if let Some(text) = gha.feed_char(ch)
                     && emit
                     && !seg_prefix_is_warning(seg_prefix)
                 {
@@ -179,7 +170,24 @@ impl OverflowTracker {
 
     fn harvest_current_segment(&mut self, is_segment_end: bool) {
         if is_segment_end {
-            self.esc.finish_segment();
+            let seg_prefix = &mut self.seg_prefix;
+            let two_part = &mut self.two_part;
+            let gha = &mut self.gha;
+            let anchors = &mut self.anchors;
+            self.esc.finish_segment(|ch| {
+                two_part.feed_char(ch);
+                if let Some(text) = gha.feed_char(ch)
+                    && !seg_prefix_is_warning(seg_prefix)
+                {
+                    record_overflow_anchor(
+                        anchors,
+                        HarvestedAnchor {
+                            kind: "gha_error",
+                            text,
+                        },
+                    );
+                }
+            });
             if let Some(text) = self.gha.finish()
                 && !seg_prefix_is_warning(&self.seg_prefix)
             {
@@ -208,7 +216,7 @@ impl OverflowTracker {
         if self.seg_truncated {
             for anchor in harvest_two_part_truncated(
                 &self.seg_prefix,
-                self.saw_double_colon,
+                &self.two_part,
                 &tail_clean.text,
                 is_segment_end,
                 MAX_OVERFLOW_SNIPPET_BYTES,
@@ -217,7 +225,9 @@ impl OverflowTracker {
             }
         }
 
-        for anchor in harvest_overflow_segment(&tail_clean.text, MAX_OVERFLOW_SNIPPET_BYTES) {
+        for anchor in
+            harvest_overflow_segment(&tail_clean.text, is_segment_end, MAX_OVERFLOW_SNIPPET_BYTES)
+        {
             record_overflow_anchor(&mut self.anchors, anchor);
         }
     }
@@ -301,7 +311,11 @@ pub(crate) fn extract_anchor_snippet(
 }
 
 /// Harvest structured `(kind, snippet)` anchors from a cleaned overflow segment.
-pub(crate) fn harvest_overflow_segment(cleaned_seg: &str, max_len: usize) -> Vec<HarvestedAnchor> {
+pub(crate) fn harvest_overflow_segment(
+    cleaned_seg: &str,
+    is_segment_end: bool,
+    max_len: usize,
+) -> Vec<HarvestedAnchor> {
     let mut out = Vec::new();
     let t = cleaned_seg.trim();
     if t.is_empty() {
@@ -314,9 +328,12 @@ pub(crate) fn harvest_overflow_segment(cleaned_seg: &str, max_len: usize) -> Vec
         }
         let slice = &t[offset..];
         let Some(matched) = classify_anchor_match(slice) else {
-            harvest_embedded_starts(slice, max_len, &mut out);
+            harvest_embedded_starts(slice, is_segment_end, max_len, &mut out);
             break;
         };
+        if !is_segment_end && (matched.anchor_at_end || matched.span.end >= slice.trim().len()) {
+            break;
+        }
         out.push(HarvestedAnchor {
             kind: matched.kind,
             text: extract_anchor_snippet(slice, &matched, max_len),
@@ -327,7 +344,12 @@ pub(crate) fn harvest_overflow_segment(cleaned_seg: &str, max_len: usize) -> Vec
     out
 }
 
-fn harvest_embedded_starts(text: &str, max_len: usize, out: &mut Vec<HarvestedAnchor>) {
+fn harvest_embedded_starts(
+    text: &str,
+    is_segment_end: bool,
+    max_len: usize,
+    out: &mut Vec<HarvestedAnchor>,
+) {
     let mut offset = 0usize;
     while offset < text.len() {
         let Some(rel) = find_embedded_start_offset(&text[offset..]) else {
@@ -336,6 +358,9 @@ fn harvest_embedded_starts(text: &str, max_len: usize, out: &mut Vec<HarvestedAn
         let abs = offset + rel;
         let cand = &text[abs..];
         if let Some(matched) = classify_anchor_match(cand) {
+            if !is_segment_end && (matched.anchor_at_end || matched.span.end >= cand.trim().len()) {
+                break;
+            }
             out.push(HarvestedAnchor {
                 kind: matched.kind,
                 text: extract_anchor_snippet(cand, &matched, max_len),

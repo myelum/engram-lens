@@ -1,5 +1,6 @@
 //! Strict, depth- and node-bounded RFC-8259 JSON parser (zero external crates).
 
+use super::ansi::has_disallowed_control;
 use std::collections::HashMap;
 
 const MAX_JSON_DEPTH: usize = 64;
@@ -48,6 +49,17 @@ impl JsonValue {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
+        }
+    }
+
+    pub(crate) fn has_disallowed_control(&self) -> bool {
+        match self {
+            Self::Str(s) => has_disallowed_control(s),
+            Self::Array(items) => items.iter().any(Self::has_disallowed_control),
+            Self::Object(map) => map
+                .iter()
+                .any(|(k, v)| has_disallowed_control(k) || v.has_disallowed_control()),
+            Self::Null | Self::Bool(_) | Self::Number(_) => false,
         }
     }
 }

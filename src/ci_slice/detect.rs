@@ -67,16 +67,17 @@ pub(crate) fn is_warning_start(line: &str) -> bool {
 /// When `is_segment_end` is `false`, end-anchored and right-boundary-sensitive matches
 /// touching the truncation cut are deferred instead of accepted prematurely.
 pub(crate) fn classify_anchor_bounded(line: &str, is_segment_end: bool) -> Option<&'static str> {
-    classify_anchor_match_bounded(line, false, is_segment_end).map(|m| m.kind)
+    classify_anchor_match_bounded(line, None, is_segment_end).map(|m| m.kind)
 }
 
 /// Single authoritative failure anchor classifier with explicit left/right boundary awareness.
-/// When `left_prev_alnum` is `true` and `line` has no leading whitespace, token matches at
-/// offset 0 are treated as continuations of an earlier alphanumeric word and rejected.
+/// When `line` has no leading whitespace and `left_prev` is non-whitespace, start-of-line prefix
+/// rules are suppressed (e.g., `aerror:`, `foo/error:`, `aFAIL `, `aValueError:`); when
+/// `left_prev` is ASCII alphanumeric, offset-0 signal tokens (e.g., `aSIGSEGV`) are also rejected.
 /// All returned byte spans index into `line.trim()`.
 pub(crate) fn classify_anchor_match_bounded(
     line: &str,
-    left_prev_alnum: bool,
+    left_prev: Option<char>,
     is_segment_end: bool,
 ) -> Option<AnchorMatch> {
     let t_open = line.trim_start();
@@ -84,17 +85,20 @@ pub(crate) fn classify_anchor_match_bounded(
     if t.is_empty() || is_warning_start(t) {
         return None;
     }
-    let open_left_alnum = left_prev_alnum && t_open.len() == line.len();
-    if let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"]) {
+    let boundary_prev = (t_open.len() == line.len()).then_some(left_prev).flatten();
+    let allow_prefix = boundary_prev.is_none_or(char::is_whitespace);
+    let open_left_alnum = boundary_prev.is_some_and(|c| c.is_ascii_alphanumeric());
+    if allow_prefix && let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"]) {
         return Some(m);
     }
-    if let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"]) {
+    if allow_prefix && let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"]) {
         return Some(m);
     }
-    if let Some(m) = classify_test_failure(t, t_open, is_segment_end) {
+    if let Some(m) = classify_test_failure(t, t_open, allow_prefix, is_segment_end) {
         return Some(m);
     }
-    if let Some(rest) = t.strip_prefix("thread '")
+    if allow_prefix
+        && let Some(rest) = t.strip_prefix("thread '")
         && let Some(rel) = rest.find(" panicked at ")
     {
         let pos = "thread '".len() + rel;
@@ -110,13 +114,13 @@ pub(crate) fn classify_anchor_match_bounded(
     if let Some(pos) = t.find("error TS") {
         return Some(AnchorMatch::single("ts_error", pos..pos + "error TS".len()));
     }
-    if let Some(m) = classify_py_error(t) {
+    if allow_prefix && let Some(m) = classify_py_error(t) {
         return Some(m);
     }
     if let Some(m) = classify_gha_exit_code(t_open, is_segment_end) {
         return Some(m);
     }
-    classify_generic_failure(t, t_open, open_left_alnum, is_segment_end)
+    classify_generic_failure(t, t_open, allow_prefix, open_left_alnum, is_segment_end)
 }
 
 fn classify_gha_exit_code(t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
@@ -173,7 +177,12 @@ fn match_prefix_any(t: &str, kind: &'static str, prefixes: &[&str]) -> Option<An
         .map(|p| AnchorMatch::single(kind, 0..p.len()))
 }
 
-fn classify_test_failure(t: &str, t_open: &str, is_segment_end: bool) -> Option<AnchorMatch> {
+fn classify_test_failure(
+    t: &str,
+    t_open: &str,
+    allow_prefix: bool,
+    is_segment_end: bool,
+) -> Option<AnchorMatch> {
     const DIRECT: &[&str] = &[
         "FAIL [",
         "TIMEOUT [",
@@ -182,35 +191,37 @@ fn classify_test_failure(t: &str, t_open: &str, is_segment_end: bool) -> Option<
         "(fail) ",
         "test result: FAILED",
     ];
-    if let Some(m) = match_prefix_any(t, "test_failure", DIRECT) {
-        return Some(m);
-    }
-    if let Some(rest) = t.strip_prefix("FAILED ")
-        && !rest.trim_start().starts_with('[')
-    {
-        return Some(AnchorMatch::single("test_failure", 0.."FAILED ".len()));
-    }
-    if is_segment_end
-        && let Some(rest) = t.strip_prefix("test ")
-        && let Some(rel) = rest.len().checked_sub(" ... FAILED".len())
-        && rest.ends_with(" ... FAILED")
-    {
-        let start = "test ".len() + rel;
-        return Some(AnchorMatch::end_anchored(
-            "test_failure",
-            0.."test ".len(),
-            start..t.len(),
-        ));
-    }
-    for prefix in ["test result:", "Summary [", "==="] {
-        if let Some(rest) = t_open.strip_prefix(prefix)
-            && let Some(span) = find_positive_count_span(rest, "failed", is_segment_end)
+    if allow_prefix {
+        if let Some(m) = match_prefix_any(t, "test_failure", DIRECT) {
+            return Some(m);
+        }
+        if let Some(rest) = t.strip_prefix("FAILED ")
+            && !rest.trim_start().starts_with('[')
         {
-            return Some(AnchorMatch::two_part(
+            return Some(AnchorMatch::single("test_failure", 0.."FAILED ".len()));
+        }
+        if is_segment_end
+            && let Some(rest) = t.strip_prefix("test ")
+            && let Some(rel) = rest.len().checked_sub(" ... FAILED".len())
+            && rest.ends_with(" ... FAILED")
+        {
+            let start = "test ".len() + rel;
+            return Some(AnchorMatch::end_anchored(
                 "test_failure",
-                0..prefix.len(),
-                prefix.len() + span.start..prefix.len() + span.end,
+                0.."test ".len(),
+                start..t.len(),
             ));
+        }
+        for prefix in ["test result:", "Summary [", "==="] {
+            if let Some(rest) = t_open.strip_prefix(prefix)
+                && let Some(span) = find_positive_count_span(rest, "failed", is_segment_end)
+            {
+                return Some(AnchorMatch::two_part(
+                    "test_failure",
+                    0..prefix.len(),
+                    prefix.len() + span.start..prefix.len() + span.end,
+                ));
+            }
         }
     }
     if let Some(cc) = t.find("::")
@@ -268,6 +279,7 @@ fn classify_py_error(t: &str) -> Option<AnchorMatch> {
 fn classify_generic_failure(
     t: &str,
     t_open: &str,
+    allow_prefix: bool,
     left_prev_alnum: bool,
     is_segment_end: bool,
 ) -> Option<AnchorMatch> {
@@ -283,7 +295,7 @@ fn classify_generic_failure(
             ));
         }
     }
-    if let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
+    if allow_prefix && let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
         return Some(m);
     }
     if let Some(span) = find_signal_token_span(t_open, left_prev_alnum, is_segment_end) {
@@ -292,7 +304,8 @@ fn classify_generic_failure(
     if let Some(span) = find_nonzero_exit_status_span(t_open, is_segment_end) {
         return Some(AnchorMatch::single("generic_error", span));
     }
-    if let Some(rest) = t_open.strip_prefix("Found ")
+    if allow_prefix
+        && let Some(rest) = t_open.strip_prefix("Found ")
         && let Some(span) = find_positive_count_span(rest, "error", is_segment_end)
     {
         return Some(AnchorMatch::two_part(
@@ -431,7 +444,7 @@ pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
-    classify_anchor_match_bounded(line, false, true)
+    classify_anchor_match_bounded(line, None, true)
 }
 
 #[cfg(test)]
@@ -550,19 +563,45 @@ mod tests {
         }
         for sig in ["SIGSEGV ", "SIGABRT ", "SIGBUS ", "SIGKILL ", "SIGILL "] {
             assert_eq!(
-                classify_anchor_match_bounded(sig, true, true),
+                classify_anchor_match_bounded(sig, Some('a'), true),
                 None,
                 "alnum left context must reject {sig:?}"
             );
             assert_eq!(
-                classify_anchor_match_bounded(&format!(" {sig}"), true, true).map(|m| m.kind),
+                classify_anchor_match_bounded(&format!(" {sig}"), Some('a'), true).map(|m| m.kind),
                 Some("generic_error"),
                 "leading space breaks left alnum context for {sig:?}"
             );
             assert_eq!(
-                classify_anchor_match_bounded(&format!("foo {sig}"), true, true).map(|m| m.kind),
+                classify_anchor_match_bounded(&format!("foo {sig}"), Some('a'), true)
+                    .map(|m| m.kind),
                 Some("generic_error"),
                 "later token unaffected by left context for {sig:?}"
+            );
+        }
+        for (sample, expected) in [
+            ("error: issue", "cargo_error"),
+            ("error[E0308]: bad", "cargo_error"),
+            ("fatal: boom", "generic_error"),
+            ("FAIL pkg", "test_failure"),
+            ("FAILED pkg", "test_failure"),
+            ("ValueError: bad", "py_error"),
+            ("Traceback (most recent call last):", "py_error"),
+            ("Summary [1 failed", "test_failure"),
+            ("Found 1 error", "generic_error"),
+            ("##[error]boom", "gha_error"),
+        ] {
+            for prev in ['a', '_', '/', '-', '.'] {
+                assert_eq!(
+                    classify_anchor_match_bounded(sample, Some(prev), true),
+                    None,
+                    "non-whitespace left context {prev:?} must reject {sample:?}"
+                );
+            }
+            assert_eq!(
+                classify_anchor_match_bounded(sample, Some(' '), true).map(|m| m.kind),
+                Some(expected),
+                "space left context must accept {sample:?}"
             );
         }
     }

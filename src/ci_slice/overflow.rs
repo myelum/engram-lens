@@ -313,8 +313,9 @@ pub(crate) fn harvest_overflow_segment(
     if t_open.trim_end().is_empty() {
         return out;
     }
-    let init_prev_alnum =
-        t_open.len() == cleaned_seg.len() && left_prev.is_some_and(|c| c.is_ascii_alphanumeric());
+    let init_prev = (t_open.len() == cleaned_seg.len())
+        .then_some(left_prev)
+        .flatten();
     let t = if is_segment_end {
         t_open.trim_end()
     } else {
@@ -326,13 +327,13 @@ pub(crate) fn harvest_overflow_segment(
             break;
         }
         let slice = &t[offset..];
-        let prev_alnum = if offset == 0 {
-            init_prev_alnum
+        let prev_char = if offset == 0 {
+            init_prev
         } else {
-            ends_alnum(&t[..offset])
+            t[..offset].chars().next_back()
         };
-        let Some(matched) = classify_anchor_match_bounded(slice, prev_alnum, is_segment_end) else {
-            harvest_embedded_starts(slice, prev_alnum, is_segment_end, max_len, &mut out);
+        let Some(matched) = classify_anchor_match_bounded(slice, prev_char, is_segment_end) else {
+            harvest_embedded_starts(slice, prev_char, is_segment_end, max_len, &mut out);
             break;
         };
         if !is_segment_end && (matched.anchor_at_end || matched.span.end >= slice.trim().len()) {
@@ -349,15 +350,9 @@ pub(crate) fn harvest_overflow_segment(
     out
 }
 
-fn ends_alnum(s: &str) -> bool {
-    s.chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-}
-
 fn harvest_embedded_starts(
     text: &str,
-    init_prev_alnum: bool,
+    init_prev: Option<char>,
     is_segment_end: bool,
     max_len: usize,
     out: &mut Vec<HarvestedAnchor>,
@@ -369,12 +364,12 @@ fn harvest_embedded_starts(
         };
         let abs = offset + rel;
         let cand = &text[abs..];
-        let prev_alnum = if abs == 0 {
-            init_prev_alnum
+        let prev_char = if abs == 0 {
+            init_prev
         } else {
-            ends_alnum(&text[..abs])
+            text[..abs].chars().next_back()
         };
-        if let Some(matched) = classify_anchor_match_bounded(cand, prev_alnum, is_segment_end) {
+        if let Some(matched) = classify_anchor_match_bounded(cand, prev_char, is_segment_end) {
             if !is_segment_end && (matched.anchor_at_end || matched.span.end >= cand.trim().len()) {
                 break;
             }

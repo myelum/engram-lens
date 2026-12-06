@@ -575,7 +575,7 @@ fn ci_slice_r2_all_ten_regression_cases() {
     // R2 P1-2 & P2-2: oversized >16 KiB line still detects trailing `error: failure at end` + reason.
     let mut long_line = String::from("Finished `dev` profile in 0.1s\n");
     long_line.push_str(&"x".repeat(16_384));
-    long_line.push_str("error: failure at end\n");
+    long_line.push_str(" error: failure at end\n");
     let out = run_stdin(&["ci-slice", "--format", "ir"], long_line.as_bytes());
     let s = String::from_utf8(out.stdout).unwrap();
     assert_eq!(jq_eval(&s, ".outcome"), "failure");
@@ -784,8 +784,8 @@ fn ci_slice_r3_all_eight_regression_cases() {
     );
 
     // R3 P1-4: 16 KiB boundary-straddling anchor AND 5th late real failure after 4 decoys.
-    let mut straddle = vec![b'x'; 16_384 - 4];
-    straddle.extend_from_slice(b"error: end failure\n");
+    let mut straddle = vec![b'x'; 16_384 - 5];
+    straddle.extend_from_slice(b" error: end failure\n");
     let out = run_stdin(&["ci-slice", "--format", "ir"], &straddle);
     let s = String::from_utf8(out.stdout).unwrap();
     assert_eq!(jq_eval(&s, ".outcome"), "failure");
@@ -793,10 +793,10 @@ fn ci_slice_r3_all_eight_regression_cases() {
 
     let mut late_anchor = vec![b'x'; 16_384];
     for i in 1..=4 {
-        late_anchor.extend_from_slice(format!("error: decoy {i} ").as_bytes());
+        late_anchor.extend_from_slice(format!(" error: decoy {i} ").as_bytes());
         late_anchor.extend_from_slice(&vec![b'y'; 2500]);
     }
-    late_anchor.extend_from_slice(b"error: REAL FAILURE\n");
+    late_anchor.extend_from_slice(b" error: REAL FAILURE\n");
     let out = run_stdin(&["ci-slice", "--format", "ir"], &late_anchor);
     let s = String::from_utf8(out.stdout).unwrap();
     assert_eq!(jq_eval(&s, ".outcome"), "failure");
@@ -1684,6 +1684,7 @@ fn ci_slice_r9_all_six_regression_cases() {
         let mut buf = vec![b'x'; 16_384];
         buf.push(b'\r');
         buf.extend_from_slice(&vec![b'x'; 300]);
+        buf.push(b' ');
         buf.extend_from_slice(head);
         buf.extend_from_slice(&vec![b'x'; 6_000]);
         buf.extend_from_slice(tail);
@@ -1875,7 +1876,7 @@ fn ci_slice_r10_timestamp_calendar_duplicate_json_keys_and_two_part_order() {
     let mut fwd_summary = vec![b'x'; 16_384];
     fwd_summary.extend_from_slice(b"\r");
     fwd_summary.extend_from_slice(&vec![b'x'; 300]);
-    fwd_summary.extend_from_slice(b"Summary [1s] ");
+    fwd_summary.extend_from_slice(b" Summary [1s] ");
     fwd_summary.extend_from_slice(&vec![b'x'; 6_000]);
     fwd_summary.extend_from_slice(b" 1 failed\n");
     let out_fwd = run_stdin(&["ci-slice", "--format", "ir"], &fwd_summary);
@@ -2436,4 +2437,91 @@ fn ci_slice_r13_left_edge_overlap_and_final_anchor_truncation() {
     let out_short = run_stdin(&["ci-slice", "--format", "ir"], b"Summary [12345 failed\n");
     let ss = String::from_utf8(out_short.stdout).unwrap();
     assert_eq!(jq_eval(&ss, ".anchors[0].text"), "Summary [12345 failed");
+}
+
+#[test]
+fn ci_slice_r14_universal_left_boundary_for_prefix_and_embedded_anchors() {
+    let cases: &[(&str, &[u8], &str)] = &[
+        ("error_colon", b"error: issue ", "cargo_error"),
+        ("error_code", b"error[E0308]: bad ", "cargo_error"),
+        ("fatal_colon", b"fatal: boom ", "generic_error"),
+        ("fail_pkg", b"FAIL pkg ", "test_failure"),
+        ("value_error", b"ValueError: bad ", "py_error"),
+        (
+            "traceback",
+            b"Traceback (most recent call last): ",
+            "py_error",
+        ),
+        ("sigsegv", b"SIGSEGV ", "generic_error"),
+    ];
+
+    for (edge_label, prefix_len, tail_len) in [
+        ("overlap_128", 16_256usize, 128usize),
+        ("drain_2k", 16_384 + 2_048, 2_100),
+    ] {
+        for &(name, marker, expected_kind) in cases {
+            // Glued to `'a'` or `'_'` (and `'/'` for prefix rules) MUST NOT fabricate a failure.
+            for (glue_label, glue_byte) in [("alnum", b'a'), ("underscore", b'_'), ("slash", b'/')]
+            {
+                if name == "sigsegv" && glue_byte != b'a' {
+                    continue;
+                }
+                let mut neg = vec![b'a'; prefix_len - 1];
+                neg.push(glue_byte);
+                neg.extend_from_slice(marker);
+                neg.extend_from_slice(&vec![b'x'; tail_len]);
+                neg.push(b'\n');
+                let out = run_stdin(&["ci-slice", "--format", "ir"], &neg);
+                let s = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(
+                    jq_eval(&s, ".outcome"),
+                    "unknown",
+                    "{edge_label}/{name}/{glue_label}: {s}"
+                );
+                assert_eq!(
+                    jq_eval(&s, ".anchors | length"),
+                    "0",
+                    "{edge_label}/{name}/{glue_label}: {s}"
+                );
+            }
+
+            // Genuine space-separated marker at the exact same offset MUST classify as failure.
+            let mut pos = vec![b'a'; prefix_len - 1];
+            pos.push(b' ');
+            pos.extend_from_slice(marker);
+            pos.extend_from_slice(&vec![b'x'; tail_len]);
+            pos.push(b'\n');
+            let out = run_stdin(&["ci-slice", "--format", "ir"], &pos);
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(
+                jq_eval(&s, ".outcome"),
+                "failure",
+                "{edge_label}/{name}/space: {s}"
+            );
+            assert_eq!(
+                jq_eval(&s, ".anchors[0].kind"),
+                expected_kind,
+                "{edge_label}/{name}/space: {s}"
+            );
+        }
+    }
+
+    // TwoPartTracker also rejects glued prefix tokens (`aSummary [`, `aFound `) across long drains.
+    for (label, glued) in [
+        ("glued_summary", b"Summary [1 ".as_slice()),
+        ("glued_found", b"Found 1 "),
+    ] {
+        let mut neg = vec![b'a'; 16_256];
+        neg.extend_from_slice(glued);
+        neg.extend_from_slice(&vec![b' '; 6_000]);
+        neg.extend_from_slice(if label == "glued_summary" {
+            b"failed\n"
+        } else {
+            b"errors\n"
+        });
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &neg);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "unknown", "{label}: {s}");
+        assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{label}: {s}");
+    }
 }

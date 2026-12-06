@@ -152,6 +152,7 @@ impl StreamTokenState {
 #[derive(Default)]
 pub(crate) struct TwoPartTracker {
     stream_pos: u64,
+    prev_non_ws: bool,
     matched: [u8; 7],
     captured: [Option<CapturedPrefix>; 7],
     tokens: StreamTokenState,
@@ -161,6 +162,7 @@ pub(crate) struct TwoPartTracker {
 impl TwoPartTracker {
     pub(crate) fn reset(&mut self) {
         self.stream_pos = 0;
+        self.prev_non_ws = false;
         self.matched = [0; 7];
         self.captured = Default::default();
         self.tokens.reset();
@@ -197,7 +199,18 @@ impl TwoPartTracker {
                     cap.text.push(ch);
                 }
             } else if ch.is_ascii() {
-                let next = advance_match(pat, self.matched[i] as usize, ch as u8);
+                let next = if i == 6 {
+                    advance_match(pat, self.matched[i] as usize, ch as u8)
+                } else {
+                    let cur = self.matched[i] as usize;
+                    if cur > 0 && pat[cur] == ch as u8 {
+                        cur + 1
+                    } else if !self.prev_non_ws && pat[0] == ch as u8 {
+                        1
+                    } else {
+                        0
+                    }
+                };
                 if next == pat.len() {
                     self.captured[i] = Some(CapturedPrefix {
                         text: std::str::from_utf8(pat).unwrap_or("").to_owned(),
@@ -210,6 +223,7 @@ impl TwoPartTracker {
                 self.matched[i] = 0;
             }
         }
+        self.prev_non_ws = !ch.is_whitespace();
     }
 
     fn record_count_match(&mut self, prev: TokenRecord, kw: &'static str) {

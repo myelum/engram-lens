@@ -138,7 +138,9 @@ impl OverflowTracker {
         {
             drop_len += 1;
         }
-        if let Some(prev) = self.seg_clean_tail[..drop_len].chars().next_back() {
+        if !(self.seg_clean_tail_start == 0 && &self.seg_clean_tail[..drop_len] == "\u{feff}")
+            && let Some(prev) = self.seg_clean_tail[..drop_len].chars().next_back()
+        {
             self.tail_prev_char = Some(prev);
         }
         self.seg_clean_tail.drain(..drop_len);

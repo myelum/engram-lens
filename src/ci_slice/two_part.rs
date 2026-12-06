@@ -223,7 +223,9 @@ impl TwoPartTracker {
                 self.matched[i] = 0;
             }
         }
-        self.prev_non_ws = !ch.is_whitespace();
+        if !(ch == '\u{feff}' && ch_start == 0) {
+            self.prev_non_ws = !ch.is_whitespace();
+        }
     }
 
     fn record_count_match(&mut self, prev: TokenRecord, kw: &'static str) {

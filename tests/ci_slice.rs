@@ -2525,3 +2525,88 @@ fn ci_slice_r14_universal_left_boundary_for_prefix_and_embedded_anchors() {
         assert_eq!(jq_eval(&s, ".anchors | length"), "0", "{label}: {s}");
     }
 }
+
+#[test]
+fn ci_slice_r15_leading_bom_preserves_long_two_part_anchors() {
+    let cases: &[(&str, &[u8], &[u8], &str)] = &[
+        ("summary", b"Summary [1", b"failed\n", "test_failure"),
+        ("found", b"Found 1", b"errors\n", "generic_error"),
+        (
+            "thread",
+            b"thread 'worker'",
+            b" panicked at src/lib.rs:1:1\n",
+            "rust_panic",
+        ),
+        ("test", b"test my_case", b" ... FAILED\n", "test_failure"),
+        (
+            "test_result",
+            b"test result: ok. 0 passed; 1",
+            b"failed\n",
+            "test_failure",
+        ),
+        (
+            "pytest_eq",
+            b"=== 1",
+            b"failed in 0.1s ===\n",
+            "test_failure",
+        ),
+    ];
+
+    // Leading UTF-8 BOM at byte 0 of a >16 KiB line.
+    for &(label, head, tail, expected_kind) in cases {
+        let mut payload = b"\xef\xbb\xbf".to_vec();
+        payload.extend_from_slice(head);
+        payload.extend_from_slice(&vec![b' '; 17_000]);
+        payload.extend_from_slice(tail);
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "bom/{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            expected_kind,
+            "bom/{label}: {s}"
+        );
+    }
+
+    // Leading UTF-8 BOM immediately after `\r` in an overflow segment.
+    for &(label, head, tail, expected_kind) in cases {
+        let mut payload = vec![b'x'; 16_384];
+        payload.extend_from_slice(b"\r\xef\xbb\xbf");
+        payload.extend_from_slice(head);
+        payload.extend_from_slice(&vec![b' '; 6_000]);
+        payload.extend_from_slice(tail);
+        let out = run_stdin(&["ci-slice", "--format", "ir"], &payload);
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".outcome"), "failure", "cr_bom/{label}: {s}");
+        assert_eq!(
+            jq_eval(&s, ".anchors[0].kind"),
+            expected_kind,
+            "cr_bom/{label}: {s}"
+        );
+    }
+
+    // Lone leading BOM drained at exact 128B overlap edge still allows deferred 16 KiB anchor.
+    let mut bom_131 = vec![b'x'; 16_384 - 131];
+    bom_131.push(b'\r');
+    bom_131.extend_from_slice(b"\xef\xbb\xbfSummary [1");
+    bom_131.extend_from_slice(&[b' '; 131 - 1 - 3 - 10 - 6]);
+    bom_131.extend_from_slice(b"failed \n");
+    let out_b131 = run_stdin(&["ci-slice", "--format", "ir"], &bom_131);
+    let sb131 = String::from_utf8(out_b131.stdout).unwrap();
+    assert_eq!(jq_eval(&sb131, ".outcome"), "failure", "{sb131}");
+    assert_eq!(
+        jq_eval(&sb131, ".anchors[0].kind"),
+        "test_failure",
+        "{sb131}"
+    );
+
+    // Mid-line BOM glued after non-whitespace (`a\u{FEFF}Summary [`) still rejected like short line.
+    let mut mid_bom = vec![b'a'; 16_256];
+    mid_bom.extend_from_slice(b"\xef\xbb\xbfSummary [1");
+    mid_bom.extend_from_slice(&vec![b' '; 6_000]);
+    mid_bom.extend_from_slice(b"failed\n");
+    let out_mb = run_stdin(&["ci-slice", "--format", "ir"], &mid_bom);
+    let smb = String::from_utf8(out_mb.stdout).unwrap();
+    assert_eq!(jq_eval(&smb, ".outcome"), "unknown", "{smb}");
+    assert_eq!(jq_eval(&smb, ".anchors | length"), "0", "{smb}");
+}

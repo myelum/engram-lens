@@ -18,6 +18,7 @@ pub(crate) enum CargoLineResult {
     FailureJson {
         rendered_lines: Vec<String>,
         anchor_text: String,
+        priority: u8,
     },
     UnknownOrMalformedJson,
 }
@@ -56,6 +57,7 @@ enum TerminalBuild {
 pub(crate) struct CargoJsonTracker {
     saw_cargo_json: bool,
     terminal_build: TerminalBuild,
+    build_finished_count: usize,
     ever_failed_build: bool,
     saw_failure_note: bool,
     saw_ice: bool,
@@ -113,6 +115,7 @@ impl CargoJsonTracker {
 
     fn handle_build_finished(&mut self, obj: &HashMap<String, JsonValue>) -> CargoLineResult {
         self.saw_cargo_json = true;
+        self.build_finished_count += 1;
         match obj.get("success").and_then(JsonValue::as_bool) {
             Some(true) => {
                 self.terminal_build = if self.ever_failed_build {
@@ -128,6 +131,7 @@ impl CargoJsonTracker {
                 CargoLineResult::FailureJson {
                     rendered_lines: vec!["cargo build-finished: success=false".to_owned()],
                     anchor_text: "cargo build-finished: success=false".to_owned(),
+                    priority: 2,
                 }
             }
             None => {
@@ -163,6 +167,7 @@ impl CargoJsonTracker {
                 CargoLineResult::FailureJson {
                     rendered_lines: lines,
                     anchor_text: cap_anchor(format!("failure-note: {raw}")),
+                    priority: 2,
                 }
             }
             l if l == "error" || l == "ice" || l.starts_with("error:") => {
@@ -194,6 +199,7 @@ impl CargoJsonTracker {
                 CargoLineResult::FailureJson {
                     rendered_lines: lines,
                     anchor_text: summary_text,
+                    priority: if is_summary_only { 2 } else { 3 },
                 }
             }
             _ => {
@@ -217,6 +223,7 @@ impl CargoJsonTracker {
             return CargoFinal::NotCargo;
         }
         let clean_eligible = self.terminal_build == TerminalBuild::Succeeded
+            && self.build_finished_count == 1
             && !self.ever_failed_build
             && self.error_count == 0
             && !self.saw_failure_note
@@ -229,6 +236,7 @@ impl CargoJsonTracker {
         }
         if let Some(primary) = self.primary_error {
             let short_circuit = self.terminal_build == TerminalBuild::Failed
+                && self.build_finished_count == 1
                 && self.specific_error_count == 1
                 && primary.has_usable_content
                 && !self.saw_ice

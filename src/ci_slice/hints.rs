@@ -19,7 +19,7 @@ impl HintExtractor {
             && let Some((file, num)) = parse_file_and_line(line)
         {
             self.hints.primary_file = Some(cap_field(file));
-            self.hints.line_number = Some(num);
+            self.hints.line_number = num;
         }
         if self.hints.failing_test.is_none() {
             self.hints.failing_test = parse_failing_test(line).map(cap_field);
@@ -28,6 +28,15 @@ impl HintExtractor {
 
     pub(crate) fn finish(self) -> FailureHints {
         self.hints
+    }
+}
+
+pub(crate) fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {
+    FailureHints {
+        error_code: primary.error_code.or(fallback.error_code),
+        primary_file: primary.primary_file.or(fallback.primary_file),
+        line_number: primary.line_number.or(fallback.line_number),
+        failing_test: primary.failing_test.or(fallback.failing_test),
     }
 }
 
@@ -90,18 +99,18 @@ fn parse_error_code(line: &str) -> Option<String> {
     None
 }
 
-fn parse_file_and_line(line: &str) -> Option<(String, u64)> {
+fn parse_file_and_line(line: &str) -> Option<(String, Option<u64>)> {
     let t = line.trim();
     if let Some(rest) = t.strip_prefix("--> ") {
-        return split_colon_location(rest);
+        return split_colon_location(rest).map(|(f, l)| (f, Some(l)));
     }
     if let Some((_, after)) = t.split_once(" panicked at ") {
         let candidate = after
             .rsplit_once(", ")
             .map_or(after, |(_, rhs)| rhs)
             .trim_end_matches(':');
-        if let Some(loc) = split_colon_location(candidate) {
-            return Some(loc);
+        if let Some((f, l)) = split_colon_location(candidate) {
+            return Some((f, Some(l)));
         }
     }
     if let Some(rest) = t.strip_prefix("::error ")
@@ -115,10 +124,10 @@ fn parse_file_and_line(line: &str) -> Option<(String, u64)> {
             && let Some((line_str, _)) = coords.split_once(',')
             && let Ok(num) = line_str.parse::<u64>()
         {
-            return Some((path.trim().replace('\\', "/"), num));
+            return Some((path.trim().replace('\\', "/"), (num > 0).then_some(num)));
         }
-        if let Some(loc) = split_colon_location(prefix) {
-            return Some(loc);
+        if let Some((f, l)) = split_colon_location(prefix) {
+            return Some((f, Some(l)));
         }
     }
     if let Some(rest) = t.strip_prefix("File \"")
@@ -126,13 +135,13 @@ fn parse_file_and_line(line: &str) -> Option<(String, u64)> {
     {
         let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
         if let Ok(num) = digits.parse::<u64>() {
-            return Some((path.replace('\\', "/"), num));
+            return Some((path.replace('\\', "/"), (num > 0).then_some(num)));
         }
     }
     None
 }
 
-fn parse_gha_file_line(meta: &str) -> Option<(String, u64)> {
+fn parse_gha_file_line(meta: &str) -> Option<(String, Option<u64>)> {
     let mut file = None;
     let mut line_num = None;
     for part in meta.split(',') {
@@ -140,10 +149,10 @@ fn parse_gha_file_line(meta: &str) -> Option<(String, u64)> {
         if let Some(f) = p.strip_prefix("file=") {
             file = Some(f.replace('\\', "/"));
         } else if let Some(l) = p.strip_prefix("line=") {
-            line_num = l.parse::<u64>().ok();
+            line_num = l.parse::<u64>().ok().filter(|&n| n > 0);
         }
     }
-    file.zip(line_num)
+    file.map(|f| (f, line_num))
 }
 
 fn split_colon_location(text: &str) -> Option<(String, u64)> {
@@ -152,11 +161,12 @@ fn split_colon_location(text: &str) -> Option<(String, u64)> {
     let last_num = last.parse::<u64>().ok()?;
     if let Some((path, line_str)) = before_last.rsplit_once(':')
         && let Ok(line) = line_str.parse::<u64>()
+        && line > 0
         && !path.is_empty()
     {
         return Some((path.replace('\\', "/"), line));
     }
-    (!before_last.is_empty()).then(|| (before_last.replace('\\', "/"), last_num))
+    (last_num > 0 && !before_last.is_empty()).then(|| (before_last.replace('\\', "/"), last_num))
 }
 
 /// Extract a failing test identifier ONLY from explicit test-runner failure markers.

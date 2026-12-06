@@ -18,7 +18,8 @@ use crate::{capture::Limits, read::open_regular};
 use cargo_json::CargoFinal;
 use clap::{Args, ValueEnum};
 use envelope::{build_window, render_bounded_json, render_text};
-use scanner::Scanner;
+use hints::merge_hints;
+use scanner::{Scanner, clip_retained_line};
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -68,7 +69,7 @@ pub(crate) struct FailureHints {
 pub(crate) struct RetainedLine {
     pub line_no: usize,
     pub text: String,
-    pub is_anchor: bool,
+    pub priority: u8,
 }
 
 impl RetainedLine {
@@ -76,7 +77,7 @@ impl RetainedLine {
         Self {
             line_no,
             text,
-            is_anchor: false,
+            priority: 0,
         }
     }
 
@@ -235,7 +236,7 @@ fn assemble_result(
     max_bytes: usize,
 ) -> (SliceResult, Vec<RetainedLine>) {
     let input_truncated = scan.stream_capped || scan.line_capped;
-    let (stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
+    let (mut stage0_resolved, outcome, failure, anchors, window_lines, extra_trunc) =
         match scan.cargo_final {
             CargoFinal::ResolvedClean => no_failure(true, Outcome::Clean, Vec::new(), false),
             CargoFinal::ResolvedError {
@@ -244,13 +245,19 @@ fn assemble_result(
                 anchor_line,
                 anchor_text,
             } => {
+                // P2-1: apply the same 1 KiB retained-line cap consistently to resolved Cargo windows.
+                let mut resolved_clipped = false;
                 let lines = rendered_lines
                     .into_iter()
                     .enumerate()
-                    .map(|(i, text)| RetainedLine {
-                        line_no: anchor_line,
-                        text,
-                        is_anchor: i == 0,
+                    .map(|(i, text)| {
+                        let (clipped_text, was_clipped) = clip_retained_line(text);
+                        resolved_clipped |= was_clipped;
+                        RetainedLine {
+                            line_no: anchor_line,
+                            text: clipped_text,
+                            priority: if i == 0 { 3 } else { 0 },
+                        }
                     })
                     .collect();
                 let anchor = Anchor {
@@ -258,15 +265,24 @@ fn assemble_result(
                     line: anchor_line,
                     text: anchor_text,
                 };
-                (true, Outcome::Failure, failure, vec![anchor], lines, false)
+                (
+                    !resolved_clipped,
+                    Outcome::Failure,
+                    failure,
+                    vec![anchor],
+                    lines,
+                    resolved_clipped,
+                )
             }
             CargoFinal::Unresolved {
                 has_failure,
                 fallback_failure,
             } => {
-                // P1-3: merge unexplained plain-text/unknown records alongside structured lines.
-                let (lines, overflowed) =
-                    merge_mixed_lines(scan.retained.0, scan.unknown_tail, scan.retained.1);
+                let (lines, overflowed) = merge_mixed_lines(
+                    scan.retained.0,
+                    scan.unknown_tail,
+                    scan.retained.1 || scan.retained_line_clipped,
+                );
                 let outcome = if has_failure || !scan.anchors.is_empty() {
                     Outcome::Failure
                 } else {
@@ -286,18 +302,22 @@ fn assemble_result(
                         scan.plain_hints,
                         scan.anchors,
                         scan.retained.0,
-                        scan.retained.1,
+                        scan.retained.1 || scan.retained_line_clipped,
                     )
                 } else if scan.completed_clean && scan.unexplained_lines == 0 && clean_ok {
                     no_failure(true, Outcome::Clean, scan.green_tail, false)
                 } else {
-                    let clipped = scan.non_ws_lines > scan.unknown_tail.len();
+                    let clipped =
+                        scan.non_ws_lines > scan.unknown_tail.len() || scan.retained_line_clipped;
                     no_failure(false, Outcome::Unknown, scan.unknown_tail, clipped)
                 }
             }
         };
 
     let (window, win_trunc) = build_window(&window_lines, max_lines, max_bytes);
+    if stage0_resolved && outcome == Outcome::Failure && (extra_trunc || win_trunc) {
+        stage0_resolved = false;
+    }
     let kept_lines = if window.is_empty() {
         0
     } else {
@@ -323,7 +343,7 @@ fn assemble_result(
     if scan.line_capped {
         stats.add_reason("line");
     }
-    if extra_trunc || win_trunc || scan.retained_line_clipped {
+    if extra_trunc || win_trunc {
         stats.add_reason("window");
     }
     let result = SliceResult {
@@ -354,7 +374,7 @@ fn merge_mixed_lines(
             .iter()
             .any(|r| r.line_no == u.line_no && r.text == u.text)
         {
-            u.is_anchor = true;
+            u.priority = u.priority.max(1);
             combined.push(u);
         }
     }
@@ -364,15 +384,6 @@ fn merge_mixed_lines(
         combined.truncate(520);
     }
     (combined, already_overflowed || capped)
-}
-
-fn merge_hints(primary: FailureHints, fallback: FailureHints) -> FailureHints {
-    FailureHints {
-        error_code: primary.error_code.or(fallback.error_code),
-        primary_file: primary.primary_file.or(fallback.primary_file),
-        line_number: primary.line_number.or(fallback.line_number),
-        failing_test: primary.failing_test.or(fallback.failing_test),
-    }
 }
 
 type OutcomeTuple = (

@@ -47,12 +47,12 @@ pub(crate) fn build_window(
         return (joined, truncated);
     }
 
-    // If the primary anchor itself exceeds `max_bytes`, truncate the anchor directly rather
-    // than skipping it and admitting non-anchor context lines instead.
-    if let Some(primary) = line_bounded.iter().find(|l| l.is_anchor)
-        && primary.text.len() > max_bytes
+    // If the highest-priority anchor itself exceeds `max_bytes`, truncate that anchor directly
+    // rather than skipping it and admitting lower-priority context lines instead.
+    if let Some(primary_idx) = primary_anchor_index(&line_bounded)
+        && line_bounded[primary_idx].text.len() > max_bytes
     {
-        let (cut, _) = truncate_utf8(&primary.text, max_bytes);
+        let (cut, _) = truncate_utf8(&line_bounded[primary_idx].text, max_bytes);
         return (cut.to_owned(), true);
     }
 
@@ -85,9 +85,16 @@ pub(crate) fn build_window(
     (out, true)
 }
 
+fn primary_anchor_index(lines: &[RetainedLine]) -> Option<usize> {
+    let max_prio = lines.iter().map(|l| l.priority).max().unwrap_or(0);
+    if max_prio == 0 {
+        return None;
+    }
+    lines.iter().position(|l| l.priority == max_prio)
+}
+
 fn select_lines_anchor_first(lines: &[RetainedLine], max_lines: usize) -> Vec<RetainedLine> {
-    let first_anchor = lines.iter().position(|l| l.is_anchor);
-    if let Some(anchor_idx) = first_anchor {
+    if let Some(anchor_idx) = primary_anchor_index(lines) {
         let head = ((max_lines * 7) / 10).clamp(1, max_lines.saturating_sub(2).max(1));
         if max_lines <= 8 || anchor_idx >= head {
             let mut picked: Vec<usize> =
@@ -112,11 +119,6 @@ fn select_lines_anchor_first(lines: &[RetainedLine], max_lines: usize) -> Vec<Re
 }
 
 fn priority_order(lines: &[RetainedLine]) -> Vec<usize> {
-    let anchors: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| l.is_anchor.then_some(i))
-        .collect();
     let mut order = Vec::with_capacity(lines.len());
     let mut seen = vec![false; lines.len()];
     let mut push = |i: usize| {
@@ -125,16 +127,27 @@ fn priority_order(lines: &[RetainedLine]) -> Vec<usize> {
             order.push(i);
         }
     };
-    if let Some(&first) = anchors.first() {
-        push(first);
+    let mut high_anchors = Vec::new();
+    for tier in [3u8, 2, 1] {
+        let tier_idxs: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l.priority == tier).then_some(i))
+            .collect();
+        if let Some(&first) = tier_idxs.first() {
+            push(first);
+        }
+        if let Some(&last) = tier_idxs.last() {
+            push(last);
+        }
+        for &idx in &tier_idxs {
+            push(idx);
+            if tier >= 2 {
+                high_anchors.push(idx);
+            }
+        }
     }
-    if let Some(&last) = anchors.last() {
-        push(last);
-    }
-    for &a in &anchors {
-        push(a);
-    }
-    for &a in &anchors {
+    for &a in &high_anchors {
         for delta in 1..=6 {
             if a + delta < lines.len() {
                 push(a + delta);
@@ -165,7 +178,12 @@ pub(crate) fn render_text(
         result.stats.input_lines,
         result.stats.kept_lines,
     );
-    if !window_lines.is_empty() && (max_lines == 1 || max_bytes < header.len() + 16) {
+    let primary_len = primary_anchor_index(window_lines).map_or(0, |i| window_lines[i].text.len());
+    // P1-5: omit the metadata header whenever including it would clip the primary anchor.
+    let header_crowds_anchor = primary_len > 0 && header.len() + 2 + primary_len > max_bytes;
+    if !window_lines.is_empty()
+        && (max_lines == 1 || header_crowds_anchor || max_bytes < header.len() + 16)
+    {
         let (mut body, _) = build_window(window_lines, max_lines, max_bytes);
         if body.len() < max_bytes {
             body.push('\n');
@@ -229,11 +247,10 @@ pub(crate) fn render_bounded_json(
         sync_window_stats(result);
         rendered = render_json_once(result, pretty);
     }
-    // P1-2: never keep `stage0_resolved: true` on a failure whose usable diagnostic was stripped.
+    // P1-2: never keep `stage0_resolved: true` on a failure after envelope/window clipping.
     if result.stage0_resolved
         && result.outcome == Outcome::Failure
-        && result.window.is_empty()
-        && result.anchors.is_empty()
+        && (result.stats.truncated || (result.window.is_empty() && result.anchors.is_empty()))
     {
         result.stage0_resolved = false;
         rendered = render_json_once(result, pretty);
@@ -257,8 +274,8 @@ pub(crate) fn render_bounded_json(
             }
             if result.stage0_resolved
                 && result.outcome == Outcome::Failure
-                && result.window.is_empty()
-                && result.anchors.is_empty()
+                && (result.stats.truncated
+                    || (result.window.is_empty() && result.anchors.is_empty()))
             {
                 result.stage0_resolved = false;
             }

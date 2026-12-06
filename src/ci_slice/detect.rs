@@ -147,7 +147,7 @@ fn contains_suspicious_word(t: &str) -> bool {
 }
 
 /// Returns `true` ONLY for strictly validated overall clean completion signals.
-/// Warnings are strictly NEUTRAL; uppercase/missing/overflowing failure counts are rejected.
+/// Every clause to the end of the line must match the expected completion grammar.
 pub(crate) fn is_green_signal(line: &str) -> bool {
     let t = line.trim();
     if t.starts_with("Finished ") {
@@ -155,55 +155,129 @@ pub(crate) fn is_green_signal(line: &str) -> bool {
             (t.contains(" profile ") || t.contains(" target(s) in ")) && ends_with_duration(t);
         return cargo_shape && !contains_suspicious_word(t);
     }
-    if t.starts_with("test result: ok.") {
-        return count_status(t, "failed") == CountStatus::Zero
-            && matches!(
-                count_status(t, "passed"),
-                CountStatus::Zero | CountStatus::Positive
-            )
-            && !matches!(
-                count_status(t, "error"),
-                CountStatus::Positive | CountStatus::Invalid
-            );
-    }
     if t == "EXIT_CODE=0" {
         return true;
     }
-    if t.starts_with("Summary [") && t.contains("tests run:") {
-        let passed_ok = matches!(
-            count_status(t, "passed"),
-            CountStatus::Zero | CountStatus::Positive
-        );
-        let failed_ok = matches!(
-            count_status(t, "failed"),
-            CountStatus::Missing | CountStatus::Zero
-        );
-        let timed_ok = matches!(
-            count_status(t, "timed"),
-            CountStatus::Missing | CountStatus::Zero
-        );
-        let leaked_ok = matches!(
-            count_status(t, "leaked"),
-            CountStatus::Missing | CountStatus::Zero
-        );
-        return passed_ok && failed_ok && timed_ok && leaked_ok;
+    if let Some(rest) = t.strip_prefix("test result: ok.") {
+        return is_valid_libtest_ok(rest);
     }
-    if t.starts_with("===") {
-        let passed_ok = matches!(
-            count_status(t, "passed"),
-            CountStatus::Zero | CountStatus::Positive
-        );
-        let failed_ok = matches!(
-            count_status(t, "failed"),
-            CountStatus::Missing | CountStatus::Zero
-        );
-        let error_ok = matches!(
-            count_status(t, "error"),
-            CountStatus::Missing | CountStatus::Zero
-        );
-        return passed_ok && failed_ok && error_ok;
+    if let Some(rest) = t.strip_prefix("Summary [") {
+        return is_valid_nextest_ok(rest);
+    }
+    if t.starts_with("===") && t.ends_with("===") {
+        return is_valid_pytest_ok(t);
     }
     false
+}
+
+fn is_valid_libtest_ok(rest: &str) -> bool {
+    let (mut saw_passed, mut saw_zero_failed) = (false, false);
+    for clause in rest.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        if let Some(dur) = clause.strip_prefix("finished in ") {
+            if dur.split_whitespace().count() != 1 || !ends_with_duration(dur) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(num) = clause.strip_suffix(" filtered out") {
+            if parse_ascii_u64(num).is_none() {
+                return false;
+            }
+            continue;
+        }
+        let Some((n, label)) = parse_count_label(clause) else {
+            return false;
+        };
+        match label {
+            "passed" => saw_passed = true,
+            "failed" if n == 0 => saw_zero_failed = true,
+            "ignored" | "measured" => {}
+            _ => return false,
+        }
+    }
+    saw_passed && saw_zero_failed
+}
+
+fn is_valid_nextest_ok(rest: &str) -> bool {
+    let Some((dur_part, after_bracket)) = rest.split_once(']') else {
+        return false;
+    };
+    let dur = dur_part.trim();
+    let Some((run_part, clauses)) = after_bracket.split_once(':') else {
+        return false;
+    };
+    let mut rt = run_part.split_whitespace();
+    let run_ok = matches!(
+        (
+            rt.next().and_then(parse_ascii_u64),
+            rt.next(),
+            rt.next(),
+            rt.next()
+        ),
+        (Some(_), Some("test" | "tests"), Some("run"), None)
+    );
+    if !run_ok
+        || dur.split_whitespace().count() != 1
+        || !ends_with_duration(dur)
+        || clauses.contains(';')
+    {
+        return false;
+    }
+    let mut saw_passed = false;
+    for clause in clauses.split(',').map(str::trim) {
+        if let Some(num) = clause.strip_suffix(" timed out") {
+            if parse_ascii_u64(num) != Some(0) {
+                return false;
+            }
+            continue;
+        }
+        let Some((n, label)) = parse_count_label(clause) else {
+            return false;
+        };
+        match label {
+            "passed" => saw_passed = true,
+            "failed" | "leaked" if n == 0 => {}
+            "skipped" => {}
+            _ => return false,
+        }
+    }
+    saw_passed
+}
+
+fn is_valid_pytest_ok(line: &str) -> bool {
+    let Some((counts, dur)) = line.trim_matches('=').trim().rsplit_once(" in ") else {
+        return false;
+    };
+    if dur.split_whitespace().count() != 1 || !ends_with_duration(dur) {
+        return false;
+    }
+    let mut saw_passed = false;
+    for clause in counts.split(',').map(str::trim) {
+        let Some((n, label)) = parse_count_label(clause) else {
+            return false;
+        };
+        match label {
+            "passed" => saw_passed = true,
+            "failed" | "error" | "errors" if n == 0 => {}
+            "skipped" | "deselected" | "xfailed" | "warning" | "warnings" => {}
+            _ => return false,
+        }
+    }
+    saw_passed
+}
+
+fn parse_count_label(clause: &str) -> Option<(u64, &str)> {
+    let mut parts = clause.split_whitespace();
+    let n = parse_ascii_u64(parts.next()?)?;
+    let label = parts.next()?;
+    parts.next().is_none().then_some((n, label))
+}
+
+fn parse_ascii_u64(tok: &str) -> Option<u64> {
+    let t = tok.trim();
+    (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| t.parse::<u64>().ok())
+        .flatten()
 }
 
 pub(crate) fn is_warning_start(line: &str) -> bool {
@@ -237,14 +311,23 @@ pub(crate) fn find_embedded_anchor_offset(text: &str) -> Option<usize> {
         "error[",
         "error:",
         "FAIL [",
+        "TIMEOUT [",
+        "LEAK [",
+        "FAIL ",
+        "FAILED ",
+        "(fail) ",
+        "test result: FAILED",
         "panicked at ",
         "##[error]",
         "::error",
         "ERROR_",
         "STATUS_",
+        "os error ",
         "SIGSEGV",
         "SIGABRT",
+        "SIGBUS",
         "exit status: ",
+        "Diff in ",
         "Traceback (most recent call last):",
         "error TS",
     ];
@@ -361,50 +444,20 @@ fn has_nonzero_os_error(t: &str) -> bool {
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CountStatus {
-    Missing,
-    Zero,
-    Positive,
-    Invalid,
-}
-
-fn count_status(line: &str, keyword: &str) -> CountStatus {
+fn has_positive_count(line: &str, keyword: &str) -> bool {
     let mut prev: Option<&str> = None;
-    let mut saw_zero = false;
-    for token in line.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.is_empty() {
-            continue;
-        }
+    for token in line
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
         let matches_kw = token.eq_ignore_ascii_case(keyword)
             || (keyword == "error" && token.eq_ignore_ascii_case("errors"));
-        if matches_kw {
-            let Some(num_tok) = prev else {
-                return CountStatus::Invalid;
-            };
-            if !num_tok.bytes().all(|b| b.is_ascii_digit()) {
-                return CountStatus::Invalid;
-            }
-            match num_tok.parse::<u64>() {
-                Ok(0) => saw_zero = true,
-                Ok(_) => return CountStatus::Positive,
-                Err(_) => return CountStatus::Invalid,
-            }
+        if matches_kw && prev.and_then(parse_ascii_u64) != Some(0) {
+            return true;
         }
         prev = Some(token);
     }
-    if saw_zero {
-        CountStatus::Zero
-    } else {
-        CountStatus::Missing
-    }
-}
-
-fn has_positive_count(line: &str, keyword: &str) -> bool {
-    matches!(
-        count_status(line, keyword),
-        CountStatus::Positive | CountStatus::Invalid
-    )
+    false
 }
 
 fn contains_win_error_token(line: &str) -> bool {

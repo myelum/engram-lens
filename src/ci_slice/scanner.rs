@@ -2,7 +2,7 @@
 
 use super::{
     Anchor, HARD_MAX_SLICE_LINES, RetainedLine, ScanOutput,
-    ansi::clean_line_segments,
+    ansi::{clean_line, clean_line_segments},
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::{
@@ -138,6 +138,12 @@ impl Scanner {
         }
         let lossy = String::from_utf8_lossy(&self.overflow_tail);
         for cr_seg in lossy.split('\r') {
+            let cleaned_seg = clean_line(cr_seg).text;
+            if classify_anchor(&cleaned_seg).is_some() {
+                let (snippet, _) = truncate_utf8(cleaned_seg.trim(), 512);
+                record_overflow_anchor(&mut self.overflow_anchors, snippet);
+                continue;
+            }
             let mut offset = 0usize;
             while offset < cr_seg.len() {
                 let Some(rel) = find_embedded_anchor_offset(&cr_seg[offset..]) else {
@@ -145,25 +151,8 @@ impl Scanner {
                 };
                 let abs = offset + rel;
                 let (snippet, _) = truncate_utf8(&cr_seg[abs..], 512);
-                let trimmed = snippet.trim();
-                if !trimmed.is_empty()
-                    && self.overflow_anchors.last().map(String::as_str) != Some(trimmed)
-                {
-                    if self.overflow_anchors.len() < MAX_OVERFLOW_ANCHORS {
-                        self.overflow_anchors.push(trimmed.to_owned());
-                    } else {
-                        // Keep earliest 2 anchors + latest 2 anchors so late failures survive decoys.
-                        self.overflow_anchors[MAX_OVERFLOW_ANCHORS - 2] =
-                            self.overflow_anchors[MAX_OVERFLOW_ANCHORS - 1].clone();
-                        self.overflow_anchors[MAX_OVERFLOW_ANCHORS - 1] = trimmed.to_owned();
-                    }
-                }
-                let advance = cr_seg[abs..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8)
-                    .max(1);
-                offset = abs + advance;
+                record_overflow_anchor(&mut self.overflow_anchors, snippet.trim());
+                offset = abs + cr_seg[abs..].chars().next().map_or(1, char::len_utf8);
             }
         }
     }
@@ -266,6 +255,7 @@ impl Scanner {
             CargoLineResult::FailureJson {
                 rendered_lines,
                 anchor_text,
+                priority,
             } => {
                 self.non_ws_lines += 1;
                 self.completed_clean = false;
@@ -275,7 +265,7 @@ impl Scanner {
                     self.push_retained(RetainedLine {
                         line_no,
                         text: capped,
-                        is_anchor: i == 0,
+                        priority: if i == 0 { priority } else { 0 },
                     });
                 }
                 true
@@ -288,7 +278,7 @@ impl Scanner {
                 let item = RetainedLine {
                     line_no,
                     text,
-                    is_anchor: true,
+                    priority: 2,
                 };
                 self.push_retained(item.clone());
                 push_ring(&mut self.unknown_tail, item.clone(), HARD_MAX_SLICE_LINES);
@@ -335,7 +325,7 @@ impl Scanner {
         self.push_retained(RetainedLine {
             line_no,
             text: capped,
-            is_anchor: true,
+            priority: 3,
         });
         self.post_context_left = CONTEXT_AFTER;
     }
@@ -370,12 +360,9 @@ impl Scanner {
     }
 
     fn cap_retained(&mut self, text: String) -> String {
-        if text.len() <= MAX_RETAINED_LINE_BYTES {
-            return text;
-        }
-        self.retained_line_clipped = true;
-        let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
-        format!("{cut}...")
+        let (out, clipped) = clip_retained_line(text);
+        self.retained_line_clipped |= clipped;
+        out
     }
 
     fn push_anchor(&mut self, kind: &'static str, line: usize, text: &str) {
@@ -444,6 +431,26 @@ impl Scanner {
             unknown_tail: self.unknown_tail.into_iter().collect(),
         }
     }
+}
+
+fn record_overflow_anchor(anchors: &mut Vec<String>, trimmed: &str) {
+    if trimmed.is_empty() || anchors.last().map(String::as_str) == Some(trimmed) {
+        return;
+    }
+    if anchors.len() < MAX_OVERFLOW_ANCHORS {
+        anchors.push(trimmed.to_owned());
+    } else {
+        anchors[MAX_OVERFLOW_ANCHORS - 2] = anchors[MAX_OVERFLOW_ANCHORS - 1].clone();
+        anchors[MAX_OVERFLOW_ANCHORS - 1] = trimmed.to_owned();
+    }
+}
+
+pub(crate) fn clip_retained_line(text: String) -> (String, bool) {
+    if text.len() <= MAX_RETAINED_LINE_BYTES {
+        return (text, false);
+    }
+    let (cut, _) = truncate_utf8(&text, MAX_RETAINED_LINE_BYTES - 3);
+    (format!("{cut}..."), true)
 }
 
 fn collect_retained(

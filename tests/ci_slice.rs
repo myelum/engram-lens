@@ -829,6 +829,129 @@ fn ci_slice_r3_all_eight_regression_cases() {
 }
 
 #[test]
+fn ci_slice_r4_all_eight_regression_cases() {
+    // R4 P0: full-line strict completion grammar rejects trailing `; disk crashed`.
+    for sample in [
+        "test result: ok. 1 passed; 0 failed; disk crashed\n",
+        "Summary [1s] 1 tests run: 1 passed; disk crashed\n",
+        "=== 1 passed, disk crashed in 0.2s ===\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "sample={sample:?}"
+        );
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "sample={sample:?}");
+    }
+
+    // R4 P1-1: repeated build-finished records must never resolve clean or short-circuit failure.
+    let err_line = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched types\\n\"}}\n";
+    let bf_true = "{\"reason\":\"build-finished\",\"success\":true}\n";
+    let bf_false = "{\"reason\":\"build-finished\",\"success\":false}\n";
+    let two_ok = format!("{bf_true}{bf_true}");
+    let out_ok = run_stdin(&["ci-slice", "--format", "ir"], two_ok.as_bytes());
+    let s_ok = String::from_utf8(out_ok.stdout).unwrap();
+    assert_eq!(jq_eval(&s_ok, ".stage0_resolved"), "false");
+    assert_ne!(jq_eval(&s_ok, ".outcome"), "clean");
+
+    let two_fail = format!("{err_line}{bf_false}{bf_false}");
+    let out_fail = run_stdin(&["ci-slice", "--format", "ir"], two_fail.as_bytes());
+    let s_fail = String::from_utf8(out_fail.stdout).unwrap();
+    assert_eq!(jq_eval(&s_fail, ".stage0_resolved"), "false");
+
+    // R4 P1-2: at `--max-bytes 484` on E+F, clipping clears stage0_resolved (never resolved with "e").
+    let ef = format!("{err_line}{bf_false}");
+    let out_484 = run_stdin(
+        &["--max-bytes", "484", "ci-slice", "--format", "ir"],
+        ef.as_bytes(),
+    );
+    let s_484 = String::from_utf8(out_484.stdout).unwrap();
+    assert_eq!(jq_eval(&s_484, ".stage0_resolved"), "false");
+
+    // R4 P1-3: real compiler error outranks unexplained prefix and build-finished under --max-lines 1 & 2.
+    let mixed = format!("unexplained prefix\n{err_line}{bf_false}");
+    for max_l in ["1", "2"] {
+        let out_ir = run_stdin(
+            &["--max-lines", max_l, "ci-slice", "--format", "ir"],
+            mixed.as_bytes(),
+        );
+        let sir = String::from_utf8(out_ir.stdout).unwrap();
+        assert!(
+            jq_eval(&sir, ".window").contains("error[E0308]: mismatched types"),
+            "max-lines={max_l} dropped compiler error: {sir}"
+        );
+        let out_txt = run_stdin(
+            &["--max-lines", max_l, "ci-slice", "--format", "text"],
+            mixed.as_bytes(),
+        );
+        let stxt = String::from_utf8(out_txt.stdout).unwrap();
+        assert!(
+            stxt.contains("error[E0308]: mismatched types"),
+            "text max-lines={max_l} dropped compiler error: {stxt:?}"
+        );
+    }
+
+    // R4 P1-4: overflow CR segment `TIMEOUT [1s] mytest` is harvested as `test_failure`.
+    let mut overflow_timeout = vec![b'x'; 16_384];
+    overflow_timeout.extend_from_slice(b"\rTIMEOUT [1s] mytest\r");
+    overflow_timeout.extend_from_slice(&vec![b'z'; 5000]);
+    overflow_timeout.push(b'\n');
+    let out_to = run_stdin(&["ci-slice", "--format", "ir"], &overflow_timeout);
+    let sto = String::from_utf8(out_to.stdout).unwrap();
+    assert_eq!(jq_eval(&sto, ".outcome"), "failure");
+    assert_eq!(jq_eval(&sto, ".anchors[0].kind"), "test_failure");
+    assert!(jq_eval(&sto, ".window").contains("TIMEOUT [1s] mytest"));
+
+    // R4 P1-5: text mode omits header when including it would clip the primary anchor.
+    let long_err = format!("error: {} END\n", "x".repeat(70));
+    let out_txt = run_stdin(
+        &[
+            "--max-lines",
+            "2",
+            "--max-bytes",
+            "130",
+            "ci-slice",
+            "--format",
+            "text",
+        ],
+        long_err.as_bytes(),
+    );
+    let stxt = String::from_utf8(out_txt.stdout).unwrap();
+    assert!(stxt.len() <= 130);
+    assert!(
+        stxt.contains("END"),
+        "header clipped anchor that fit without header: {stxt:?}"
+    );
+
+    // R4 P2-1: resolved Cargo error with >1 KiB rendered line is consistently clipped to 1 KiB.
+    let big_rendered = format!("error: {} UNIQUE_SUFFIX\\n", "x".repeat(2000));
+    let big_cargo = format!(
+        "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"message\":\"big\",\"code\":{{\"code\":\"E0308\"}},\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":1,\"is_primary\":true}}],\"rendered\":\"{big_rendered}\"}}}}\n{bf_false}"
+    );
+    let out_bc = run_stdin(&["ci-slice", "--format", "ir"], big_cargo.as_bytes());
+    let sbc = String::from_utf8(out_bc.stdout).unwrap();
+    let bc_win = jq_eval(&sbc, ".window");
+    assert!(
+        bc_win.len() <= 1024,
+        "resolved Cargo window bypassed 1 KiB cap: {}",
+        bc_win.len()
+    );
+    assert!(!bc_win.contains("UNIQUE_SUFFIX"));
+    assert_eq!(jq_eval(&sbc, ".stats.truncated"), "true");
+    assert_eq!(jq_eval(&sbc, ".stage0_resolved"), "false");
+
+    // Cross-repo parity: GHA `::error file=src/cli.rs,line=0::msg` normalizes line=0 to null.
+    let gha_zero = b"::error file=src/cli.rs,line=0::zero line annotation\n";
+    let out_gz = run_stdin(&["ci-slice", "--format", "ir"], gha_zero);
+    let sgz = String::from_utf8(out_gz.stdout).unwrap();
+    assert_eq!(jq_eval(&sgz, ".failure.primary_file"), "src/cli.rs");
+    assert_eq!(jq_eval(&sgz, ".failure.line_number"), "null");
+}
+
+#[test]
 fn ci_slice_p0_2_p1_5_p1_6_p2_1_streaming_timeout_newlines_and_escapes() {
     // P0-2: >16 MiB log with failure at the very end must NOT be hidden as clean.
     let mut big = Vec::with_capacity(17 * 1024 * 1024 + 256);

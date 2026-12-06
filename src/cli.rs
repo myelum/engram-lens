@@ -21,7 +21,7 @@ pub(crate) struct Cli {
     /// Maximum bytes retained separately for stdout and stderr (default: 12000, or 24000 for ci-slice).
     #[arg(long, global = true, value_parser = value_parser!(u32).range(1..=1_048_576))]
     pub max_bytes: Option<u32>,
-    /// Maximum lines retained separately for stdout and stderr (default: 100, or 250 for ci-slice, max 300).
+    /// Maximum lines retained separately for stdout and stderr (default: 100, or 250 for ci-slice, max 250).
     #[arg(long, global = true, value_parser = value_parser!(u32).range(1..=10_000))]
     pub max_lines: Option<u32>,
     /// Deadline in milliseconds (default: 10000 for inspection, 120000 for Cargo).

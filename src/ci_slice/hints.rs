@@ -1,43 +1,97 @@
-//! Deterministic Stage-0 `failure.v1` hint extraction from failure anchor windows.
+//! Incremental deterministic Stage-0 `failure.v1` hint extraction.
 
-use super::{FailureHints, cargo_json::extract_fn_name_from_snippet, detect::EXCEPTIONS};
+use super::{FailureHints, detect::EXCEPTIONS, envelope::truncate_utf8};
 
-/// Extract deterministic Stage-0 failure hints strictly from failure anchor windows.
-pub(crate) fn extract_failure_hints(lines: &[String], anchor_indices: &[usize]) -> FailureHints {
-    let mut hints = FailureHints::default();
-    if anchor_indices.is_empty() {
-        return hints;
-    }
-    let mut in_scope = vec![false; lines.len()];
-    for &idx in anchor_indices {
-        let end = (idx + 12).min(lines.len().saturating_sub(1));
-        for slot in &mut in_scope[idx..=end] {
-            *slot = true;
+pub(crate) const MAX_HINT_FIELD_BYTES: usize = 256;
+
+/// Incrementally extracts `failure.v1` hints from lines inside failure anchor scopes.
+#[derive(Default)]
+pub(crate) struct HintExtractor {
+    hints: FailureHints,
+    saw_test_attr_prev: bool,
+}
+
+impl HintExtractor {
+    pub(crate) fn feed_line(&mut self, line: &str) {
+        if self.hints.error_code.is_none() {
+            self.hints.error_code = parse_error_code(line).map(cap_field);
         }
-    }
-    let mut snippet_lines = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if !in_scope[idx] {
-            continue;
-        }
-        snippet_lines.push(line.as_str());
-        if hints.error_code.is_none() {
-            hints.error_code = parse_error_code(line);
-        }
-        if hints.primary_file.is_none()
+        if self.hints.primary_file.is_none()
             && let Some((file, num)) = parse_file_and_line(line)
         {
-            hints.primary_file = Some(file);
-            hints.line_number = Some(num);
+            self.hints.primary_file = Some(cap_field(file));
+            self.hints.line_number = Some(num);
         }
-        if hints.failing_test.is_none() {
-            hints.failing_test = parse_failing_test(line);
+        if self.hints.failing_test.is_none() {
+            if let Some(name) = parse_failing_test(line) {
+                self.hints.failing_test = Some(cap_field(name));
+            } else if self.saw_test_attr_prev
+                && let Some(name) = parse_snippet_fn_name(line)
+            {
+                self.hints.failing_test = Some(cap_field(name));
+            }
+        }
+        let code_part = snippet_code_part(line);
+        if is_test_attribute(code_part) {
+            self.saw_test_attr_prev = true;
+        } else if !code_part.is_empty() && !code_part.starts_with("#[") {
+            self.saw_test_attr_prev = false;
         }
     }
-    if hints.failing_test.is_none() {
-        hints.failing_test = extract_fn_name_from_snippet(&snippet_lines.join("\n"));
+
+    pub(crate) fn finish(self) -> FailureHints {
+        self.hints
     }
-    hints
+}
+
+/// Extract a failing test name from a structured compiler snippet ONLY when an explicit
+/// `#[test]` (or `#[...::test]` / `#[rstest]`) attribute precedes the `fn` declaration.
+pub(crate) fn extract_annotated_test_from_snippet(snippet: &str) -> Option<String> {
+    let mut saw_test_attr = false;
+    for line in snippet.lines() {
+        let code = snippet_code_part(line);
+        if saw_test_attr && let Some(name) = parse_snippet_fn_name(line) {
+            return Some(cap_field(name));
+        }
+        if is_test_attribute(code) {
+            saw_test_attr = true;
+        } else if !code.is_empty() && !code.starts_with("#[") {
+            saw_test_attr = false;
+        }
+    }
+    None
+}
+
+pub(crate) fn cap_field(value: String) -> String {
+    let (capped, _) = truncate_utf8(&value, MAX_HINT_FIELD_BYTES);
+    capped.to_owned()
+}
+
+fn snippet_code_part(line: &str) -> &str {
+    line.split_once('|').map_or(line, |(_, rhs)| rhs).trim()
+}
+
+fn is_test_attribute(code: &str) -> bool {
+    if !code.starts_with("#[") || !code.ends_with(']') {
+        return false;
+    }
+    let inner = code[2..code.len() - 1].trim();
+    let head = inner.split('(').next().unwrap_or(inner).trim();
+    head == "test" || head.ends_with("::test") || head == "rstest"
+}
+
+fn parse_snippet_fn_name(line: &str) -> Option<String> {
+    let code = snippet_code_part(line);
+    let rest = code
+        .strip_prefix("fn ")
+        .or_else(|| code.strip_prefix("async fn "))
+        .or_else(|| code.strip_prefix("pub fn "))
+        .or_else(|| code.strip_prefix("pub(crate) fn "))?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!name.is_empty() && name != "main").then_some(name)
 }
 
 fn parse_error_code(line: &str) -> Option<String> {
@@ -176,9 +230,17 @@ fn parse_failing_test(line: &str) -> Option<String> {
     {
         return Some(leaf_ident(name.trim()));
     }
+    if let Some(rest) = t.strip_prefix("---- ")
+        && let Some((name, _)) = rest
+            .split_once(" stdout ----")
+            .or_else(|| rest.split_once(" stderr ----"))
+    {
+        return Some(leaf_ident(name.trim()));
+    }
     if let Some(rest) = t.strip_prefix("thread '")
         && let Some((thread_name, _)) = rest.split_once("' panicked at")
         && thread_name != "main"
+        && thread_name != "unnamed"
         && !thread_name.starts_with("tokio-runtime")
     {
         return Some(leaf_ident(thread_name));

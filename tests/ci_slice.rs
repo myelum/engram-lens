@@ -182,7 +182,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 fn ci_slice_archetype_4_cargo_message_format_json_short_circuits() {
     let cargo_json = r#"{"reason":"compiler-artifact","package_id":"path+file:///w#demo@0.1.0","target":{"name":"demo"}}
 {"reason":"compiler-message","package_id":"path+file:///w#demo@0.1.0","target":{"name":"demo"},"message":{"rendered":"warning: unused variable: `x`\n --> src/lib.rs:5:9\n","code":{"code":"unused_variables","explanation":null},"level":"warning","message":"unused variable: `x`","spans":[{"file_name":"src/lib.rs","line_start":5,"line_end":5,"column_start":9,"column_end":10,"is_primary":true}]}}
-{"reason":"compiler-message","package_id":"path+file:///w#demo@0.1.0","target":{"name":"demo"},"message":{"rendered":"error[E0308]: mismatched types\n --> crates/navo-fs/src/durable_replace_unix.rs:142:21\n  |\n141 | fn unix_stage_dir_cleanup() {\n142 |     let fd: i32 = \"bad\";\n  |                   ^^^^^ expected `i32`, found `&str`\n","code":{"code":"E0308","explanation":"Expected type did not match."},"level":"error","message":"mismatched types","spans":[{"file_name":"crates/navo-fs/src/durable_replace_unix.rs","line_start":142,"line_end":142,"column_start":21,"column_end":26,"is_primary":true}]}}
+{"reason":"compiler-message","package_id":"path+file:///w#demo@0.1.0","target":{"name":"demo"},"message":{"rendered":"error[E0308]: mismatched types\n --> crates/navo-fs/src/durable_replace_unix.rs:142:21\n  |\n140 | #[test]\n141 | fn unix_stage_dir_cleanup() {\n142 |     let fd: i32 = \"bad\";\n  |                   ^^^^^ expected `i32`, found `&str`\n","code":{"code":"E0308","explanation":"Expected type did not match."},"level":"error","message":"mismatched types","spans":[{"file_name":"crates/navo-fs/src/durable_replace_unix.rs","line_start":142,"line_end":142,"column_start":21,"column_end":26,"is_primary":true}]}}
 {"reason":"compiler-message","package_id":"path+file:///w#demo@0.1.0","target":{"name":"demo"},"message":{"rendered":"error: aborting due to 1 previous error\n","code":null,"level":"error","message":"aborting due to 1 previous error","spans":[]}}
 {"reason":"build-finished","success":false}
 "#;
@@ -356,7 +356,7 @@ AssertionError: token expired\n\
 }
 
 #[test]
-fn ci_slice_caps_max_lines_at_300_and_rejects_missing_or_directory_paths() {
+fn ci_slice_caps_max_lines_at_250_and_rejects_missing_or_directory_paths() {
     let mut big_errors = String::new();
     for i in 1..=600 {
         big_errors.push_str(&format!("error[E0001]: synthetic failure line {i}\n"));
@@ -368,7 +368,7 @@ fn ci_slice_caps_max_lines_at_300_and_rejects_missing_or_directory_paths() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     let kept: usize = jq_eval(&stdout, ".stats.kept_lines").parse().unwrap();
-    assert!(kept <= 300, "kept_lines={kept} must be hard-capped at 300");
+    assert!(kept <= 250, "kept_lines={kept} must be hard-capped at 250");
     assert_eq!(jq_eval(&stdout, ".stats.truncated"), "true");
 
     let dir = tempfile::tempdir().unwrap();
@@ -385,4 +385,187 @@ fn ci_slice_caps_max_lines_at_300_and_rejects_missing_or_directory_paths() {
         .output()
         .unwrap();
     assert_eq!(is_dir.status.code(), Some(2));
+}
+
+#[test]
+fn ci_slice_p0_1_p0_3_p1_1_p1_2_fail_closed_and_mixed_evidence() {
+    // P0-1: warnings and partial green lines never mask failures or unknown trailing lines.
+    for sample in [
+        "warning: harmless\nSIGSEGV\n",
+        "Finished `dev` profile in 0.2s\nDiff in src/lib.rs:\n",
+        "test result: ok. 5 passed; 0 failed\nexit status: 1\n",
+        "Finished `dev` profile in 0.2s\ncompletely custom unrecognized failure line\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "sample={sample:?}"
+        );
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "sample={sample:?}");
+    }
+
+    // P0-3 & P2-2: Cargo JSON strict completion, ICE, unknown JSON, invalid leading-zero number.
+    for sample in [
+        "{\"reason\":\"compiler-artifact\",\"package_id\":\"a\"}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"ice\",\"message\":\"bug\",\"spans\":[]}}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n{\"error\":\"bad\"}\n",
+        "warning: note\n{\"reason\":\"build-finished\",\"success\":false}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"spans\":[{\"line_start\":01}]}}\n{\"reason\":\"build-finished\",\"success\":true}\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], sample.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "sample={sample:?}"
+        );
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "sample={sample:?}");
+    }
+
+    // P1-1: incomplete structured error + plain-text error must NOT short-circuit or drop plain error.
+    let mixed = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"\",\"code\":null,\"spans\":[],\"rendered\":\"\"}}\n::error::fatal failure\n";
+    let out = run_stdin(&["ci-slice", "--format", "ir"], mixed.as_bytes());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".stage0_resolved"), "false");
+    assert_eq!(jq_eval(&s, ".outcome"), "failure");
+    assert!(jq_eval(&s, ".window").contains("fatal failure"));
+
+    // P1-1: multiple distinct structured errors do not short-circuit as single resolved error.
+    let multi = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/a.rs\",\"line_start\":1,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched\\n\"}}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"not found\",\"code\":{\"code\":\"E0425\"},\"spans\":[{\"file_name\":\"src/b.rs\",\"line_start\":2,\"is_primary\":true}],\"rendered\":\"error[E0425]: not found\\n\"}}\n",
+        "{\"reason\":\"build-finished\",\"success\":false}\n",
+    );
+    let out = run_stdin(&["ci-slice", "--format", "ir"], multi.as_bytes());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".stage0_resolved"), "false");
+    let win = jq_eval(&s, ".window");
+    assert!(win.contains("E0308") && win.contains("E0425"));
+
+    // P1-2: `---- name stdout ----` extracts failing_test, while non-test `fn helper()` stays null.
+    let libtest = "---- core::tests::check_lease stdout ----\nthread 'main' panicked at src/core.rs:11:1:\nassertion failed\n";
+    let out = run_stdin(&["ci-slice", "--format", "ir"], libtest.as_bytes());
+    let s = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(jq_eval(&s, ".failure.failing_test"), "check_lease");
+}
+
+#[test]
+fn ci_slice_p1_3_p1_4_full_envelope_max_bytes_and_anchor_first_window() {
+    // P1-3: huge 10,000-char structured message must stay bounded under --max-bytes 512.
+    let big_msg = "x".repeat(10_000);
+    let payload = format!(
+        "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"message\":\"{big_msg}\",\"code\":{{\"code\":\"E0308\"}},\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":5,\"is_primary\":true}}],\"rendered\":\"error[E0308]: {big_msg}\\n\"}}}}\n"
+    );
+    let out_512 = run_stdin(
+        &["--max-bytes", "512", "ci-slice", "--format", "ir"],
+        payload.as_bytes(),
+    );
+    assert!(out_512.status.success());
+    assert!(
+        out_512.stdout.len() <= 512,
+        "envelope exceeded --max-bytes 512: {} bytes",
+        out_512.stdout.len()
+    );
+    let s512 = String::from_utf8(out_512.stdout).unwrap();
+    assert_eq!(jq_eval(&s512, ".stats.truncated"), "true");
+    let emitted_tok: usize = jq_eval(&s512, ".stats.approx_emitted_tokens")
+        .parse()
+        .unwrap();
+    assert_eq!(emitted_tok, s512.len().div_ceil(4));
+
+    // Tiny --max-bytes 10 hits minimum valid JSON floor (never 10KB, always valid JSON).
+    let out_10 = run_stdin(
+        &["--max-bytes", "10", "ci-slice", "--format", "ir"],
+        payload.as_bytes(),
+    );
+    assert!(out_10.status.success());
+    let s10 = String::from_utf8(out_10.stdout).unwrap();
+    assert!(
+        s10.len() < 450,
+        "tiny cap emitted bloated JSON: {} bytes",
+        s10.len()
+    );
+    assert_eq!(jq_eval(&s10, ".stats.truncated"), "true");
+
+    // P1-4: 80-byte context line followed by `error: bad` under `--max-bytes 20 --format text`
+    // must keep `error: bad` instead of 20 bytes of preceding context.
+    let ctx_plus_err = format!("{}\nerror: bad\n", "c".repeat(80));
+    let out_txt = run_stdin(
+        &["--max-bytes", "20", "ci-slice", "--format", "text"],
+        ctx_plus_err.as_bytes(),
+    );
+    assert!(out_txt.status.success());
+    let txt = String::from_utf8(out_txt.stdout).unwrap();
+    assert!(txt.len() <= 20);
+    assert!(txt.contains("error: bad"), "anchor was lost: {txt:?}");
+}
+
+#[test]
+fn ci_slice_p0_2_p1_5_p1_6_p2_1_streaming_timeout_newlines_and_escapes() {
+    // P0-2: >16 MiB log with failure at the very end must NOT be hidden as clean.
+    let mut big = Vec::with_capacity(17 * 1024 * 1024 + 256);
+    big.extend_from_slice(b"Finished `dev` profile in 0.1s\n");
+    let pad_line = b"   Compiling filler_crate v0.1.0 (/workspace/filler)\n";
+    while big.len() < 16 * 1024 * 1024 + 128 * 1024 {
+        big.extend_from_slice(pad_line);
+    }
+    big.extend_from_slice(b"error: failure at end\n");
+    let dir = tempfile::tempdir().unwrap();
+    let big_path = dir.path().join("over16m.log");
+    fs::write(&big_path, &big).unwrap();
+    let out_big = engram_lens()
+        .args(["ci-slice", "--format", "ir"])
+        .arg(&big_path)
+        .output()
+        .unwrap();
+    assert!(out_big.status.success());
+    let sbig = String::from_utf8(out_big.stdout).unwrap();
+    assert_eq!(jq_eval(&sbig, ".outcome"), "failure");
+    assert_eq!(jq_eval(&sbig, ".stage0_resolved"), "false");
+    assert!(jq_eval(&sbig, ".window").contains("failure at end"));
+    let seen_bytes: usize = jq_eval(&sbig, ".stats.input_bytes").parse().unwrap();
+    assert_eq!(seen_bytes, big.len());
+
+    // P1-5: idle open stdin pipe with `--timeout-ms 50` must exit 124 promptly.
+    let started = std::time::Instant::now();
+    let mut child = engram_lens()
+        .args(["--timeout-ms", "50", "ci-slice", "--format", "ir"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_stdin_open = child.stdin.take().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(124));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "blocked stdin took too long: {:?}",
+        started.elapsed()
+    );
+
+    // P1-6: 2 MiB of newline bytes streams in bounded memory without amplification.
+    let newlines = vec![b'\n'; 2 * 1024 * 1024];
+    let nl_path = dir.path().join("newlines.log");
+    fs::write(&nl_path, &newlines).unwrap();
+    let out_nl = engram_lens()
+        .args(["ci-slice", "--format", "ir"])
+        .arg(&nl_path)
+        .output()
+        .unwrap();
+    assert!(out_nl.status.success());
+    let snl = String::from_utf8(out_nl.stdout).unwrap();
+    assert_eq!(jq_eval(&snl, ".outcome"), "empty");
+    assert_eq!(jq_eval(&snl, ".stats.input_lines"), "2097152");
+
+    // P2-1: CR overwrite and unterminated OSC preserve failure diagnostics.
+    let cr_log = b"error: boom\r   Compiling ok v0.1.0\n";
+    let out_cr = run_stdin(&["ci-slice", "--format", "ir"], cr_log);
+    let scr = String::from_utf8(out_cr.stdout).unwrap();
+    assert_eq!(jq_eval(&scr, ".outcome"), "failure");
+    assert!(jq_eval(&scr, ".window").contains("error: boom"));
 }

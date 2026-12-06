@@ -1,6 +1,6 @@
-//! Deterministic SHA-256 input digest and `ir.v1` / `json` / `text` envelope renderers.
+//! Streaming SHA-256, anchor-first window budgeting, and bounded `ir.v1`/`json`/`text` rendering.
 
-use super::SliceResult;
+use super::{RetainedLine, SliceResult};
 use crate::doctor::json_str;
 use std::fmt::Write as _;
 
@@ -15,31 +15,66 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Compute a lowercase 64-hex-char FIPS 180-4 SHA-256 digest without external crates.
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let (chunks, rem) = data.as_chunks::<64>();
-    for block in chunks {
-        compress_block(&mut state, block);
+/// Streaming FIPS 180-4 SHA-256 hasher (O(1) memory, zero external crates).
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
     }
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
-    pad[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
-    let (pad_blocks, _) = pad[..total_len].as_chunks::<64>();
-    for block in pad_blocks {
-        compress_block(&mut state, block);
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + need].copy_from_slice(&data[..need]);
+            self.buf_len += need;
+            data = &data[need..];
+            if self.buf_len == 64 {
+                compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            compress_block(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
     }
-    let mut hex = String::with_capacity(64);
-    for word in state {
-        let _ = write!(hex, "{word:08x}");
+
+    pub(crate) fn finish(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut pad = [0u8; 128];
+        pad[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        pad[self.buf_len] = 0x80;
+        let total_len = if self.buf_len + 9 <= 64 { 64 } else { 128 };
+        pad[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+        let (blocks, _) = pad[..total_len].as_chunks::<64>();
+        for block in blocks {
+            compress_block(&mut self.state, block);
+        }
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(hex, "{word:08x}");
+        }
+        hex
     }
-    hex
 }
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -94,18 +129,147 @@ pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
     (&text[..end], true)
 }
 
-/// Render bounded plain text output with a 1-line deterministic metadata header.
+/// Build an anchor-first bounded window within `max_lines` and `max_bytes`.
+pub(crate) fn build_window(
+    lines: &[RetainedLine],
+    max_lines: usize,
+    max_bytes: usize,
+) -> (String, bool) {
+    if lines.is_empty() || max_lines == 0 || max_bytes == 0 {
+        return (String::new(), !lines.is_empty());
+    }
+    let mut truncated = false;
+    let line_bounded: Vec<RetainedLine> = if lines.len() > max_lines {
+        truncated = true;
+        if max_lines <= 3 {
+            lines[..max_lines].to_vec()
+        } else {
+            let head = ((max_lines * 7) / 10).clamp(1, max_lines - 2);
+            let tail = max_lines - head - 1;
+            let omitted = lines.len() - head - tail;
+            let mut merged = Vec::with_capacity(max_lines);
+            merged.extend_from_slice(&lines[..head]);
+            merged.push(RetainedLine::marker(format!(
+                "... [{omitted} lines omitted] ..."
+            )));
+            merged.extend_from_slice(&lines[lines.len() - tail..]);
+            merged
+        }
+    } else {
+        lines.to_vec()
+    };
+
+    let full_len: usize = line_bounded
+        .iter()
+        .enumerate()
+        .map(|(i, l)| l.text.len() + usize::from(i > 0))
+        .sum();
+    if full_len <= max_bytes {
+        let joined = line_bounded
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (joined, truncated);
+    }
+
+    // Byte pressure: budget failure anchors FIRST, then nearest context & tail.
+    let order = priority_order(&line_bounded);
+    let mut chosen = vec![false; line_bounded.len()];
+    let mut used = 0usize;
+    let mut count = 0usize;
+    for idx in order {
+        let cost = line_bounded[idx].text.len() + usize::from(count > 0);
+        if used + cost <= max_bytes {
+            chosen[idx] = true;
+            used += cost;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        let primary = line_bounded
+            .iter()
+            .find(|l| l.is_anchor)
+            .or_else(|| line_bounded.last())
+            .expect("non-empty");
+        let (cut, _) = truncate_utf8(&primary.text, max_bytes);
+        return (cut.to_owned(), true);
+    }
+    let mut out = String::with_capacity(used);
+    for (idx, line) in line_bounded.iter().enumerate() {
+        if chosen[idx] {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line.text);
+        }
+    }
+    (out, true)
+}
+
+fn priority_order(lines: &[RetainedLine]) -> Vec<usize> {
+    let anchors: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.is_anchor.then_some(i))
+        .collect();
+    let mut order = Vec::with_capacity(lines.len());
+    let mut seen = vec![false; lines.len()];
+    let mut push = |i: usize| {
+        if !seen[i] {
+            seen[i] = true;
+            order.push(i);
+        }
+    };
+    if let Some(&first) = anchors.first() {
+        push(first);
+    }
+    if let Some(&last) = anchors.last() {
+        push(last);
+    }
+    for &a in &anchors {
+        push(a);
+    }
+    for &a in &anchors {
+        for delta in 1..=6 {
+            if a + delta < lines.len() {
+                push(a + delta);
+            }
+            if let Some(prev) = a.checked_sub(delta) {
+                push(prev);
+            }
+        }
+    }
+    for i in (0..lines.len()).rev() {
+        push(i);
+    }
+    order
+}
+
+/// Render bounded plain text output with anchor preservation under tight `--max-bytes`.
 pub(crate) fn render_text(result: &SliceResult, max_lines: usize, max_bytes: usize) -> String {
     let sha_short = &result.stats.input_sha256[..12];
-    let mut full = format!(
+    let header = format!(
         "# ci-slice outcome={} stage0_resolved={} input_lines={} kept_lines={} sha256={sha_short}",
         result.outcome.as_str(),
         result.stage0_resolved,
         result.stats.input_lines,
         result.stats.kept_lines,
     );
+    if !result.window.is_empty() && max_bytes < header.len() + 16 {
+        let mut body = result.window.clone();
+        if body.len() < max_bytes {
+            body.push('\n');
+        }
+        let (capped, _) = truncate_utf8(&body, max_bytes);
+        return capped.to_owned();
+    }
+    let mut full = header;
     if !result.window.is_empty() && max_lines > 1 {
         for line in result.window.lines().take(max_lines - 1) {
+            if full.len() + 1 + line.len() + 1 > max_bytes {
+                break;
+            }
             full.push('\n');
             full.push_str(line);
         }
@@ -115,8 +279,81 @@ pub(crate) fn render_text(result: &SliceResult, max_lines: usize, max_bytes: usi
     capped.to_owned()
 }
 
-/// Render the `ir.v1` JSON envelope (compact for `--format ir`, indented for `--format json`).
-pub(crate) fn render_json(result: &SliceResult, pretty: bool) -> String {
+/// Render a valid `ir.v1` JSON envelope strictly enforcing `max_bytes` (down to the minimum
+/// valid JSON envelope floor) and computing `approx_emitted_tokens` from actual emitted bytes.
+pub(crate) fn render_bounded_json(
+    result: &mut SliceResult,
+    window_lines: &[RetainedLine],
+    max_lines: usize,
+    max_bytes: usize,
+    pretty: bool,
+) -> String {
+    let mut rendered = render_json_once(result, pretty);
+    if rendered.len() > max_bytes {
+        result.stats.truncated = true;
+        // Shrink window first using anchor-first budgeting to fit within total envelope budget.
+        let saved_window = std::mem::take(&mut result.window);
+        let base_no_win = render_json_once(result, pretty).len();
+        if base_no_win < max_bytes {
+            let avail = max_bytes - base_no_win;
+            let (new_win, _) = build_window(window_lines, max_lines, avail);
+            result.window = new_win;
+            trim_window_for_json_escape(result, max_bytes, pretty);
+        } else {
+            // Even without window, envelope + anchors exceeds max_bytes: drop anchors first.
+            let _ = saved_window;
+            while !result.anchors.is_empty() && render_json_once(result, pretty).len() > max_bytes {
+                result.anchors.pop();
+            }
+        }
+        sync_window_stats(result);
+        rendered = render_json_once(result, pretty);
+    }
+    // Fixed-point convergence so `approx_emitted_tokens` reflects actual serialized bytes.
+    for _ in 0..3 {
+        let tokens = rendered.len().div_ceil(4);
+        if result.stats.approx_emitted_tokens == tokens && rendered.len() <= max_bytes {
+            break;
+        }
+        result.stats.approx_emitted_tokens = tokens;
+        rendered = render_json_once(result, pretty);
+        if rendered.len() > max_bytes && !result.window.is_empty() {
+            result.stats.truncated = true;
+            trim_window_for_json_escape(result, max_bytes, pretty);
+            sync_window_stats(result);
+            rendered = render_json_once(result, pretty);
+        }
+    }
+    rendered
+}
+
+fn trim_window_for_json_escape(result: &mut SliceResult, max_bytes: usize, pretty: bool) {
+    while !result.window.is_empty() {
+        let len = render_json_once(result, pretty).len();
+        if len <= max_bytes {
+            break;
+        }
+        let excess = len - max_bytes;
+        let target = result.window.len().saturating_sub(excess.max(1));
+        let (cut, _) = truncate_utf8(&result.window, target);
+        result.window = cut.to_owned();
+    }
+}
+
+fn sync_window_stats(result: &mut SliceResult) {
+    result.stats.kept_lines = if result.window.is_empty() {
+        0
+    } else {
+        result.window.lines().count()
+    };
+    result.stats.kept_bytes = result.window.len();
+    result.stats.dropped_lines = result
+        .stats
+        .input_lines
+        .saturating_sub(result.stats.kept_lines);
+}
+
+fn render_json_once(result: &SliceResult, pretty: bool) -> String {
     let (nl, i1, i2, i3, sp) = if pretty {
         ("\n", "  ", "    ", "      ", " ")
     } else {
@@ -184,19 +421,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
+    fn streaming_sha256_matches_nist_vectors_across_chunk_sizes() {
+        for (input, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc".as_slice(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".as_slice(),
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            for chunk_size in [1, 7, 64, 128] {
+                let mut h = Sha256::new();
+                for chunk in input.chunks(chunk_size) {
+                    h.update(chunk);
+                }
+                assert_eq!(h.finish(), expected);
+            }
+        }
     }
 
     #[test]

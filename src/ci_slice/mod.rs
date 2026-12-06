@@ -1,33 +1,34 @@
 //! Deterministic Stage-0 CI/build/test log slicer (`engram-lens ci-slice`).
 //!
-//! 100% offline, zero-ML, zero-network: strips ANSI/progress noise, short-circuits
-//! clean/warning-only green logs and `cargo --message-format=json` compiler errors,
-//! and emits a bounded error window (`ir.v1`) for downstream System-1 extraction.
+//! 100% offline, zero-ML, zero-network: streams input incrementally with bounded memory
+//! and deadline enforcement, strips ANSI/progress noise, short-circuits only unambiguous
+//! clean logs or complete single-error Cargo JSON diagnostics, and emits a bounded `ir.v1`
+//! envelope or plain text window.
 
 mod cargo_json;
 mod detect;
 mod envelope;
 mod hints;
+mod json_parse;
+mod scanner;
 
 use crate::{capture::Limits, read::open_regular};
-use cargo_json::{CargoJsonOutcome, try_parse_cargo_json};
 use clap::{Args, ValueEnum};
-use detect::{classify_anchor, clean_line, is_green_signal, is_noise_line};
-use envelope::{render_json, render_text, sha256_hex, truncate_utf8};
-use hints::extract_failure_hints;
+use envelope::{render_bounded_json, render_text};
+use scanner::Scanner;
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
     time::Instant,
 };
 
 pub(crate) const DEFAULT_SLICE_LINES: usize = 250;
-pub(crate) const HARD_MAX_SLICE_LINES: usize = 300;
+pub(crate) const HARD_MAX_SLICE_LINES: usize = 250;
 pub(crate) const DEFAULT_SLICE_BYTES: usize = 24_000;
-const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
-const MAX_REPORTED_ANCHORS: usize = 16;
-const CONTEXT_BEFORE: usize = 4;
-const CONTEXT_AFTER: usize = 14;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_STREAM_BYTES: usize = 128 * 1024 * 1024;
 
 /// Slice a verbose CI, compiler, or test log into a bounded failure window (`ir.v1`).
 #[derive(Args)]
@@ -58,6 +59,27 @@ pub(crate) struct FailureHints {
     pub primary_file: Option<String>,
     pub line_number: Option<u64>,
     pub failing_test: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedLine {
+    pub line_no: usize,
+    pub text: String,
+    pub is_anchor: bool,
+}
+
+impl RetainedLine {
+    pub(crate) fn plain(line_no: usize, text: String) -> Self {
+        Self {
+            line_no,
+            text,
+            is_anchor: false,
+        }
+    }
+
+    pub(crate) fn marker(text: String) -> Self {
+        Self::plain(0, text)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -108,380 +130,215 @@ pub(crate) struct SliceResult {
     pub window: String,
 }
 
-/// Read the input log (bounded), slice it deterministically, and render the requested format.
+/// Stream the input with deadline enforcement, slice deterministically, and render output.
 pub(crate) fn run(args: &CiSliceArgs, limits: Limits, deadline: Instant) -> io::Result<String> {
-    let (raw, input_capped) = read_input(args.path.as_deref(), deadline)?;
     let max_lines = limits.lines.clamp(1, HARD_MAX_SLICE_LINES);
     let max_bytes = limits.bytes.max(1);
-    let mut result = slice_bytes(&raw, max_lines, max_bytes);
-    result.stats.truncated |= input_capped;
+    let mut scanner = Scanner::new(MAX_STREAM_BYTES);
+    match args.path.as_deref() {
+        Some(p) if p != Path::new("-") => {
+            let mut file = open_regular(p)?;
+            scan_file(&mut file, &mut scanner, deadline)?;
+        }
+        _ => scan_stdin(&mut scanner, deadline)?,
+    }
+    check_deadline(deadline)?;
+    let (mut result, window_lines) = scanner.finish(max_lines, max_bytes)?;
+    check_deadline(deadline)?;
     Ok(match args.format {
-        SliceFormat::Ir => render_json(&result, false),
-        SliceFormat::Json => render_json(&result, true),
+        SliceFormat::Ir => {
+            render_bounded_json(&mut result, &window_lines, max_lines, max_bytes, false)
+        }
+        SliceFormat::Json => {
+            render_bounded_json(&mut result, &window_lines, max_lines, max_bytes, true)
+        }
         SliceFormat::Text => render_text(&result, max_lines, max_bytes),
     })
 }
 
-fn read_input(path: Option<&Path>, deadline: Instant) -> io::Result<(Vec<u8>, bool)> {
-    match path {
-        Some(p) if p != Path::new("-") => {
-            let mut file = open_regular(p)?;
-            read_bounded(&mut file, deadline)
-        }
-        _ => {
-            let stdin = io::stdin();
-            let mut locked = stdin.lock();
-            read_bounded(&mut locked, deadline)
-        }
+pub(crate) fn check_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "ci-slice timed out",
+        ));
     }
+    Ok(())
 }
 
-fn read_bounded(reader: &mut impl Read, deadline: Instant) -> io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut capped = false;
+fn scan_file(reader: &mut impl Read, scanner: &mut Scanner, deadline: Instant) -> io::Result<()> {
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
     loop {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "ci-slice timed out while reading input",
-            ));
-        }
+        check_deadline(deadline)?;
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_INPUT_BYTES.saturating_sub(out.len());
-                if n > remaining {
-                    out.extend_from_slice(&buf[..remaining]);
-                    capped = true;
+                if scanner.feed_chunk(&buf[..n], deadline)? {
                     break;
                 }
-                out.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok((out, capped))
+    Ok(())
 }
 
-fn slice_bytes(input: &[u8], max_lines: usize, max_bytes: usize) -> SliceResult {
-    let input_sha256 = sha256_hex(input);
-    let input_bytes = input.len();
-    let text = String::from_utf8_lossy(input);
-    let mut cleaned = Vec::new();
-    let mut ansi_stripped = false;
-    for raw_line in text.split('\n') {
-        let (clean, had_ansi) = clean_line(raw_line);
-        ansi_stripped |= had_ansi;
-        cleaned.push(clean);
-    }
-    if text.ends_with('\n') && cleaned.last().is_some_and(String::is_empty) {
-        cleaned.pop();
-    }
-    let input_lines = cleaned.len();
-
-    if let Some(cargo_outcome) = try_parse_cargo_json(&cleaned) {
-        return finish_cargo_json(
-            cargo_outcome,
-            input_lines,
-            input_bytes,
-            ansi_stripped,
-            input_sha256,
-            max_lines,
-            max_bytes,
-        );
-    }
-
-    let non_ws_lines = cleaned.iter().filter(|l| !l.trim().is_empty()).count();
-    if non_ws_lines == 0 {
-        return build_result(
-            true,
-            Outcome::Empty,
-            FailureHints::default(),
-            Vec::new(),
-            String::new(),
-            false,
-            input_lines,
-            input_bytes,
-            ansi_stripped,
-            input_sha256,
-        );
-    }
-
-    let mut anchors = Vec::new();
-    let mut anchor_indices = Vec::new();
-    let mut green_lines = Vec::new();
-    for (idx, line) in cleaned.iter().enumerate() {
-        if let Some(kind) = classify_anchor(line) {
-            anchor_indices.push(idx);
-            if anchors.len() < MAX_REPORTED_ANCHORS {
-                let (snippet, _) = truncate_utf8(line.trim(), 200);
-                anchors.push(Anchor {
-                    kind,
-                    line: idx + 1,
-                    text: snippet.to_owned(),
-                });
+/// Read stdin via a bounded background channel so idle/blocked pipes honor `--timeout-ms`.
+fn scan_stdin(scanner: &mut Scanner, deadline: Instant) -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
+    thread::spawn(move || {
+        let mut stdin = io::stdin();
+        let mut buf = vec![0u8; READ_CHUNK_BYTES];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
             }
-        } else if is_green_signal(line) {
-            green_lines.push(line.clone());
         }
-    }
-
-    if !anchor_indices.is_empty() {
-        let selected = collect_anchor_windows(&cleaned, &anchor_indices);
-        let (window, truncated) = cap_window_lines(&selected, max_lines, max_bytes);
-        let failure = extract_failure_hints(&cleaned, &anchor_indices);
-        return build_result(
-            false,
-            Outcome::Failure,
-            failure,
-            anchors,
-            window,
-            truncated,
-            input_lines,
-            input_bytes,
-            ansi_stripped,
-            input_sha256,
-        );
-    }
-
-    if !green_lines.is_empty() {
-        let keep_start = green_lines.len().saturating_sub(3);
-        let (window, truncated) =
-            cap_window_lines(&green_lines[keep_start..], max_lines, max_bytes);
-        return build_result(
-            true,
-            Outcome::Clean,
-            FailureHints::default(),
-            Vec::new(),
-            window,
-            truncated,
-            input_lines,
-            input_bytes,
-            ansi_stripped,
-            input_sha256,
-        );
-    }
-
-    let filtered: Vec<String> = cleaned
-        .into_iter()
-        .filter(|l| !is_noise_line(l) && !l.trim().is_empty())
-        .collect();
-    let tail_start = filtered.len().saturating_sub(max_lines);
-    let (window, truncated) = cap_window_lines(&filtered[tail_start..], max_lines, max_bytes);
-    build_result(
-        false,
-        Outcome::Unknown,
-        FailureHints::default(),
-        Vec::new(),
-        window,
-        truncated || tail_start > 0,
-        input_lines,
-        input_bytes,
-        ansi_stripped,
-        input_sha256,
-    )
-}
-
-fn finish_cargo_json(
-    outcome: CargoJsonOutcome,
-    input_lines: usize,
-    input_bytes: usize,
-    ansi_stripped: bool,
-    input_sha256: String,
-    max_lines: usize,
-    max_bytes: usize,
-) -> SliceResult {
-    match outcome {
-        CargoJsonOutcome::Clean => build_result(
-            true,
-            Outcome::Clean,
-            FailureHints::default(),
-            Vec::new(),
-            String::new(),
-            false,
-            input_lines,
-            input_bytes,
-            ansi_stripped,
-            input_sha256,
-        ),
-        CargoJsonOutcome::Error {
-            failure,
-            rendered_lines,
-            anchor_line,
-            anchor_text,
-        } => {
-            let (window, truncated) = cap_window_lines(&rendered_lines, max_lines, max_bytes);
-            build_result(
-                true,
-                Outcome::Failure,
-                failure,
-                vec![Anchor {
-                    kind: "cargo_json_error",
-                    line: anchor_line,
-                    text: anchor_text,
-                }],
-                window,
-                truncated,
-                input_lines,
-                input_bytes,
-                ansi_stripped,
-                input_sha256,
-            )
+    });
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ci-slice timed out waiting for stdin",
+            ));
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_result(
-    stage0_resolved: bool,
-    outcome: Outcome,
-    failure: FailureHints,
-    anchors: Vec<Anchor>,
-    window: String,
-    truncated: bool,
-    input_lines: usize,
-    input_bytes: usize,
-    ansi_stripped: bool,
-    input_sha256: String,
-) -> SliceResult {
-    let kept_lines = if window.is_empty() {
-        0
-    } else {
-        window.lines().count()
-    };
-    let kept_bytes = window.len();
-    SliceResult {
-        stage0_resolved,
-        outcome,
-        failure,
-        stats: SliceStats {
-            input_lines,
-            input_bytes,
-            kept_lines,
-            kept_bytes,
-            dropped_lines: input_lines.saturating_sub(kept_lines),
-            ansi_stripped,
-            truncated,
-            approx_raw_tokens: input_bytes.div_ceil(4),
-            approx_emitted_tokens: kept_bytes.div_ceil(4),
-            input_sha256,
-        },
-        anchors,
-        window,
-    }
-}
-
-fn collect_anchor_windows(lines: &[String], anchor_indices: &[usize]) -> Vec<String> {
-    let last_idx = lines.len().saturating_sub(1);
-    let mut intervals: Vec<(usize, usize)> = Vec::new();
-    for &idx in anchor_indices {
-        let start = idx.saturating_sub(CONTEXT_BEFORE);
-        let end = (idx + CONTEXT_AFTER).min(last_idx);
-        if let Some(prev) = intervals.last_mut()
-            && start <= prev.1.saturating_add(2)
-        {
-            prev.1 = prev.1.max(end);
-            continue;
-        }
-        intervals.push((start, end));
-    }
-
-    let mut anchor_mask = vec![false; lines.len()];
-    for &idx in anchor_indices {
-        anchor_mask[idx] = true;
-    }
-
-    let mut out = Vec::new();
-    let mut prev_end: Option<usize> = None;
-    for (start, end) in intervals {
-        if let Some(pe) = prev_end
-            && start > pe + 1
-        {
-            let skipped = start - pe - 1;
-            out.push(format!("... [{skipped} lines omitted] ..."));
-        }
-        let mut prev_blank = false;
-        for idx in start..=end {
-            let line = &lines[idx];
-            if !anchor_mask[idx] && is_noise_line(line) {
-                continue;
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(chunk)) => {
+                if scanner.feed_chunk(&chunk, deadline)? {
+                    break;
+                }
             }
-            let blank = line.trim().is_empty();
-            if blank && prev_blank {
-                continue;
+            Ok(Err(err)) => return Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ci-slice timed out waiting for stdin",
+                ));
             }
-            prev_blank = blank;
-            out.push(line.clone());
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        prev_end = Some(end);
     }
-    out
-}
-
-fn cap_window_lines(lines: &[String], max_lines: usize, max_bytes: usize) -> (String, bool) {
-    let mut truncated = false;
-    let bounded: Vec<String> = if lines.len() > max_lines {
-        truncated = true;
-        if max_lines <= 3 {
-            lines[..max_lines].to_vec()
-        } else {
-            let head_len = ((max_lines * 7) / 10).clamp(1, max_lines - 2);
-            let tail_len = max_lines - head_len - 1;
-            let omitted = lines.len() - head_len - tail_len;
-            let mut merged = Vec::with_capacity(max_lines);
-            merged.extend_from_slice(&lines[..head_len]);
-            merged.push(format!("... [{omitted} lines omitted] ..."));
-            merged.extend_from_slice(&lines[lines.len() - tail_len..]);
-            merged
-        }
-    } else {
-        lines.to_vec()
-    };
-
-    let joined = bounded.join("\n");
-    let (capped, byte_cut) = truncate_utf8(&joined, max_bytes);
-    (capped.to_owned(), truncated || byte_cut)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fmt::Write as _;
+    use detect::clean_line;
+    use std::{fmt::Write as _, time::Duration};
+
+    fn slice_mem(input: &[u8], max_lines: usize, max_bytes: usize) -> SliceResult {
+        slice_mem_with_cap(input, max_lines, max_bytes, MAX_STREAM_BYTES)
+    }
+
+    fn slice_mem_with_cap(
+        input: &[u8],
+        max_lines: usize,
+        max_bytes: usize,
+        stream_cap: usize,
+    ) -> SliceResult {
+        let mut scanner = Scanner::new(stream_cap);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let _ = scanner.feed_chunk(input, deadline).unwrap();
+        let (mut res, lines) = scanner.finish(max_lines, max_bytes).unwrap();
+        let _ = render_bounded_json(&mut res, &lines, max_lines, max_bytes, false);
+        res
+    }
 
     #[test]
-    fn ansi_and_osc_hyperlinks_and_cr_progress_are_stripped() {
+    fn ansi_osc_cr_and_malformed_escapes_preserve_diagnostics() {
         let raw = "\x1b[1;32mBuilding\x1b[0m\r\x1b]8;;file:///a.rs\x07\x1b[31merror[E0425]\x1b[0m: missing\x1b]8;;\x1b\\";
-        let (clean, had_ansi) = clean_line(raw);
-        assert!(had_ansi);
-        assert_eq!(clean, "error[E0425]: missing");
+        let c = clean_line(raw);
+        assert!(c.had_ansi && !c.malformed_escape);
+        assert_eq!(c.text, "error[E0425]: missing");
+
+        let bad_osc = "warning: ok\n\x1b]8;;unterminated error: failed\nFinished `dev` profile\n";
+        let res = slice_mem(bad_osc.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+        assert!(!res.stage0_resolved);
+        assert_ne!(res.outcome, Outcome::Clean);
+        assert!(res.window.contains("error: failed"));
+
+        let esc_utf8 = clean_line("\x1b🚀 ok");
+        assert!(esc_utf8.malformed_escape);
+        assert_eq!(esc_utf8.text, "🚀 ok");
     }
 
     #[test]
-    fn warning_mentioning_error_is_never_classified_as_failure() {
-        let log = "warning: unused variable `error_code`\n  --> src/lib.rs:12:9\nwarning: `demo` generated 1 warning\nFinished `dev` profile in 0.4s\n";
-        let res = slice_bytes(log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
-        assert!(res.stage0_resolved);
-        assert_eq!(res.outcome, Outcome::Clean);
-        assert_eq!(res.failure, FailureHints::default());
-        assert!(res.anchors.is_empty());
+    fn p0_1_warnings_and_partial_success_never_hide_failures() {
+        for sample in [
+            "warning: harmless\nSIGSEGV\n",
+            "Finished `dev` profile in 0.1s\nDiff in src/lib.rs:\n",
+            "test result: ok. 12 passed; 0 failed\nexit status: 1\n",
+            "Finished `dev` profile in 0.1s\nunexplained novel tool crash\n",
+            "warning: lonely warning with no completion\n",
+        ] {
+            let res = slice_mem(sample.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+            assert!(
+                !res.stage0_resolved && res.outcome != Outcome::Clean,
+                "sample must NOT resolve clean: {sample:?} -> {:?} resolved={}",
+                res.outcome,
+                res.stage0_resolved
+            );
+        }
     }
 
     #[test]
-    fn cargo_json_warning_only_resolves_clean() {
-        let log = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"unused\",\"spans\":[],\"rendered\":\"warning: unused\\n\"}}\n{\"reason\":\"build-finished\",\"success\":true}\n";
-        let res = slice_bytes(log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
-        assert!(res.stage0_resolved);
-        assert_eq!(res.outcome, Outcome::Clean);
-        assert_eq!(res.failure, FailureHints::default());
+    fn p0_2_truncated_stream_never_resolves_clean_or_empty() {
+        let log = "Finished `dev` profile in 0.1s\npadding padding\nerror: tail fail\n";
+        let res = slice_mem_with_cap(log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES, 40);
+        assert!(res.stats.truncated);
+        assert!(!res.stage0_resolved);
+        assert_ne!(res.outcome, Outcome::Clean);
+    }
+
+    #[test]
+    fn p0_3_and_p1_1_and_p1_2_cargo_json_invariants() {
+        let lone = "{\"reason\":\"compiler-artifact\",\"package_id\":\"a\"}\n";
+        let r = slice_mem(lone.as_bytes(), 250, 24_000);
+        assert!(!r.stage0_resolved && r.outcome != Outcome::Clean);
+
+        let ice = "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"ice\",\"message\":\"internal compiler error\",\"spans\":[],\"rendered\":\"error: internal compiler error\\n\"}}\n";
+        let r = slice_mem(ice.as_bytes(), 250, 24_000);
+        assert_eq!(r.outcome, Outcome::Failure);
+
+        let unknown = "{\"reason\":\"build-finished\",\"success\":true}\n{\"error\":\"bad\"}\n";
+        let r = slice_mem(unknown.as_bytes(), 250, 24_000);
+        assert!(!r.stage0_resolved && r.outcome != Outcome::Clean);
+
+        let fail_bf = "warning: note\n{\"reason\":\"build-finished\",\"success\":false}\n";
+        let r = slice_mem(fail_bf.as_bytes(), 250, 24_000);
+        assert!(!r.stage0_resolved && r.outcome == Outcome::Failure);
+
+        let summary_first = concat!(
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"aborting due to 1 previous error\",\"code\":null,\"spans\":[],\"rendered\":\"error: aborting due to 1 previous error\\n\"}}\n",
+            "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"message\":\"mismatched types\",\"code\":{\"code\":\"E0308\"},\"spans\":[{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}],\"rendered\":\"error[E0308]: mismatched types\\n10 | fn helper() {}\\n\"}}\n",
+            "{\"reason\":\"build-finished\",\"success\":false}\n"
+        );
+        let r = slice_mem(summary_first.as_bytes(), 250, 24_000);
+        assert!(r.stage0_resolved);
+        assert_eq!(r.failure.error_code.as_deref(), Some("E0308"));
+        assert_eq!(r.failure.primary_file.as_deref(), Some("src/lib.rs"));
+        assert_eq!(r.failure.line_number, Some(10));
+        assert_eq!(r.failure.failing_test, None);
     }
 
     #[test]
     fn windows_drive_paths_and_clippy_deny_codes_are_extracted() {
         let win_log =
             "thread 'win_test' panicked at C:\\work\\navo\\src\\fs.rs:88:\nERROR_ACCESS_DENIED\n";
-        let res = slice_bytes(win_log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+        let res = slice_mem(win_log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
         assert_eq!(res.outcome, Outcome::Failure);
         assert_eq!(
             res.failure.error_code.as_deref(),
@@ -495,7 +352,7 @@ mod tests {
         assert_eq!(res.failure.failing_test.as_deref(), Some("win_test"));
 
         let clippy_log = "error: used `unwrap()` on a `Result` value\n  --> src/app.rs:19:5\n   = note: `-D clippy::unwrap-used` implied by `-D warnings`\n";
-        let cres = slice_bytes(
+        let cres = slice_mem(
             clippy_log.as_bytes(),
             DEFAULT_SLICE_LINES,
             DEFAULT_SLICE_BYTES,
@@ -517,7 +374,7 @@ mod tests {
         }
         log.push_str("error[E0308]: mismatched types\n  --> src/lib.rs:42:9\n");
         let start = Instant::now();
-        let res = slice_bytes(log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
+        let res = slice_mem(log.as_bytes(), DEFAULT_SLICE_LINES, DEFAULT_SLICE_BYTES);
         let elapsed = start.elapsed();
         assert_eq!(res.outcome, Outcome::Failure);
         assert_eq!(res.failure.error_code.as_deref(), Some("E0308"));

@@ -16,7 +16,7 @@ fn fixture(script: &str) -> (tempfile::TempDir, Command) {
     fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
     fs::set_permissions(stub, fs::Permissions::from_mode(0o700)).unwrap();
     let path = env::join_paths([root.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_finrod"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_engram-lens"));
     cmd.env("PATH", path).current_dir(root.path());
     (root, cmd)
 }

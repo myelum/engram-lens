@@ -6,8 +6,8 @@ use std::{
     process::{Command, Output},
 };
 
-fn finrod() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_finrod"))
+fn engram_lens() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_engram-lens"))
 }
 
 fn ok(output: Output) -> String {
@@ -25,7 +25,7 @@ fn read_batches_files_and_returns_union_of_numbered_ranges() {
     for name in ["a", "b"] {
         fs::write(root.path().join(name), "one\ntwo\nthree\nfour\nfive\n").unwrap();
     }
-    let out = ok(finrod()
+    let out = ok(engram_lens()
         .current_dir(root.path())
         .args([
             "read", "--range", "4:5", "--range", "1:2", "--range", "2:2", "a", "b",
@@ -44,7 +44,7 @@ fn read_batches_share_the_line_cap_and_label_truncation() {
     for name in ["a", "b"] {
         fs::write(root.path().join(name), "one\ntwo\n").unwrap();
     }
-    let output = finrod()
+    let output = engram_lens()
         .current_dir(root.path())
         .args(["--max-lines", "4", "read", "a", "b"])
         .output()
@@ -63,7 +63,7 @@ fn invalid_or_conflicting_read_ranges_fail_without_output() {
         vec!["read", "--range", "4:2", "missing"],
         vec!["read", "--from", "3", "--range", "1:2", "missing"],
     ] {
-        let output = finrod().args(args).output().unwrap();
+        let output = engram_lens().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("--range"));
@@ -86,7 +86,7 @@ fn git_state_reports_staged_files_without_changing_the_index() {
     fs::write(path.join("one.txt"), "hello\n").unwrap();
     ok(git(path).args(["add", "--", "one.txt"]).output().unwrap());
     let index = fs::read(path.join(".git/index")).unwrap();
-    let status = ok(finrod()
+    let status = ok(engram_lens()
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["git-state", "--path"])
         .arg(path)
@@ -94,7 +94,7 @@ fn git_state_reports_staged_files_without_changing_the_index() {
         .unwrap());
     assert!(status.contains("# branch.head"));
     assert!(status.contains("one.txt"));
-    let staged = ok(finrod()
+    let staged = ok(engram_lens()
         .args(["git-state", "--mode", "staged", "--path"])
         .arg(path)
         .output()
@@ -115,7 +115,7 @@ fn fake_cargo(script: &str) -> (tempfile::TempDir, Command) {
     fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     let child_path =
         env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
-    let mut cmd = finrod();
+    let mut cmd = engram_lens();
     cmd.env("PATH", child_path).current_dir(root.path());
     (root, cmd)
 }

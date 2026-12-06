@@ -1,4 +1,4 @@
-//! Regression and coverage tests for Finrod v0.3.2 audit fixes and previously untested subcommands.
+//! Regression and coverage tests for engram-lens v0.3.2 audit fixes and previously untested subcommands.
 
 #![cfg(unix)]
 
@@ -13,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn finrod() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_finrod"))
+fn engram_lens() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_engram-lens"))
 }
 
 fn stub(dir: &Path, binary: &str, body: &str) {
@@ -36,7 +36,7 @@ fn inherited_sigchld_ignore_preserves_backend_exit_status() {
         .args([
             "-c",
             "import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); os.execv(sys.argv[1], sys.argv[1:])",
-            env!("CARGO_BIN_EXE_finrod"),
+            env!("CARGO_BIN_EXE_engram-lens"),
             "search",
             "needle",
         ])
@@ -62,7 +62,7 @@ fn real_closed_fd2_and_unwritable_stderr_preserve_backend_exit_status() {
             "-c",
             r#""$1" --max-lines 1 search needle 2>&-"#,
             "_",
-            env!("CARGO_BIN_EXE_finrod"),
+            env!("CARGO_BIN_EXE_engram-lens"),
         ])
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
@@ -73,7 +73,7 @@ fn real_closed_fd2_and_unwritable_stderr_preserve_backend_exit_status() {
 
     // Also verify a non-BrokenPipe stderr write error (ENOSPC via /dev/full) preserves exit 17.
     if let Ok(dev_full) = fs::OpenOptions::new().write(true).open("/dev/full") {
-        let status = finrod()
+        let status = engram_lens()
             .env("PATH", path_with_sys(dir.path()))
             .current_dir(dir.path())
             .args(["--max-lines", "1", "search", "needle"])
@@ -90,8 +90,8 @@ fn stderr_diagnostics_are_framed_after_unterminated_backend_stderr() {
     let dir = tempfile::tempdir().unwrap();
     stub(dir.path(), "rg", "printf 'partial-err' >&2\nexit 1");
 
-    // Truncated backend stderr without trailing newline gets a separating newline before `finrod:`.
-    let clipped = finrod()
+    // Truncated backend stderr without trailing newline gets a separating newline before `engram-lens:`.
+    let clipped = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["--max-bytes", "7", "search", "needle"])
@@ -100,11 +100,11 @@ fn stderr_diagnostics_are_framed_after_unterminated_backend_stderr() {
     assert_eq!(clipped.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&clipped.stderr),
-        "partial\nfinrod: stderr truncated; kept 7 bytes\n"
+        "partial\nengram-lens: stderr truncated; kept 7 bytes\n"
     );
 
     // Unclipped backend stderr without trailing newline is NOT mutated when no notice follows.
-    let clean = finrod()
+    let clean = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["search", "needle"])
@@ -115,7 +115,7 @@ fn stderr_diagnostics_are_framed_after_unterminated_backend_stderr() {
 
     // Timeout error emitted by main() after unterminated backend stderr is also framed.
     stub(dir.path(), "rg", "printf 'hanging' >&2\nsleep 5");
-    let timed_out = finrod()
+    let timed_out = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["--timeout-ms", "150", "search", "needle"])
@@ -123,7 +123,7 @@ fn stderr_diagnostics_are_framed_after_unterminated_backend_stderr() {
         .unwrap();
     assert_eq!(timed_out.status.code(), Some(124));
     let err = String::from_utf8_lossy(&timed_out.stderr);
-    assert!(err.starts_with("hanging\nfinrod: "), "got: {err:?}");
+    assert!(err.starts_with("hanging\nengram-lens: "), "got: {err:?}");
 }
 
 #[cfg(target_os = "linux")]
@@ -137,7 +137,7 @@ fn late_child_completion_after_expired_deadline_exits_124() {
         "rg",
         "printf 'started' > started\nwhile [ ! -f go ]; do sleep 0.01; done\nprintf 'late\\n'\nexit 0",
     );
-    let child = finrod()
+    let child = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["--timeout-ms", "150", "search", "needle"])
@@ -197,7 +197,7 @@ sys.exit(proc.returncode)
 "#
         );
         let output = Command::new("python3")
-            .args(["-c", &script, env!("CARGO_BIN_EXE_finrod")])
+            .args(["-c", &script, env!("CARGO_BIN_EXE_engram-lens")])
             .output()
             .unwrap();
         assert_eq!(
@@ -226,7 +226,7 @@ fn timeout_reaps_direct_child_that_left_its_process_group() {
         r#"exec python3 -c 'import os, time; os.setpgid(0, os.getpgid(os.getppid())); open("moved", "w").close(); time.sleep(30)'"#,
     );
     let started = Instant::now();
-    let output = finrod()
+    let output = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["--timeout-ms", "250", "search", "needle"])
@@ -243,7 +243,7 @@ fn timeout_reaps_direct_child_that_left_its_process_group() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sigterm_terminates_finrod_while_blocked_emitting_stdout() {
+fn sigterm_terminates_engram_lens_while_blocked_emitting_stdout() {
     use rustix::process::{Pid, Signal, kill_process};
     use std::os::unix::process::ExitStatusExt;
 
@@ -253,7 +253,7 @@ fn sigterm_terminates_finrod_while_blocked_emitting_stdout() {
         "rg",
         r#"python3 -c 'import sys; sys.stdout.write("x" * 200000); sys.stdout.flush()' && printf 'done' > rg-done"#,
     );
-    let mut child = finrod()
+    let mut child = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args([
@@ -273,7 +273,7 @@ fn sigterm_terminates_finrod_while_blocked_emitting_stdout() {
         assert!(Instant::now() < deadline, "stub rg did not finish");
         thread::sleep(Duration::from_millis(5));
     }
-    // Give Finrod time to reap rg and block in emit_stdout() on the undrained 64 KiB pipe.
+    // Give engram-lens time to reap rg and block in emit_stdout() on the undrained 64 KiB pipe.
     thread::sleep(Duration::from_millis(60));
     kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
     let wait_deadline = Instant::now() + Duration::from_secs(2);
@@ -284,7 +284,7 @@ fn sigterm_terminates_finrod_while_blocked_emitting_stdout() {
         if Instant::now() >= wait_deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("finrod ignored SIGTERM while blocked emitting stdout");
+            panic!("engram-lens ignored SIGTERM while blocked emitting stdout");
         }
         thread::sleep(Duration::from_millis(10));
     };
@@ -302,7 +302,7 @@ fn sigint_during_http_dns_resolution_exits_130() {
 
     let dir = tempfile::tempdir().unwrap();
     stub(dir.path(), "getent", "printf 'ready' > ready\nsleep 5");
-    let child = finrod()
+    let child = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
         .args(["http-probe", "https://fixture.test/"])
@@ -335,7 +335,7 @@ fn http_probe_timeout_consistently_exits_124_not_28() {
                 thread::sleep(Duration::from_millis(600));
             }
         });
-        let output = finrod()
+        let output = engram_lens()
             .args(["--timeout-ms", "200", "http-probe", "--loopback", &url])
             .output()
             .unwrap();
@@ -374,7 +374,7 @@ fn http_probe_handles_relative_tmpdir_starting_with_append_redirect() {
     });
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join(">>dir")).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .current_dir(root.path())
         .env("TMPDIR", ">>dir")
         .args(["http-probe", "--loopback", &url])
@@ -399,7 +399,7 @@ fn http_probe_rejects_curl_8_3_and_dev_versions_before_connecting() {
         "curl",
         "if [ \"$1\" = '--version' ]; then printf 'curl 8.3.0 (fixture)\\n'; exit 0; fi\nexit 99",
     );
-    let output = finrod()
+    let output = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .args(["http-probe", "--loopback", "http://127.0.0.1:1/test"])
         .output()
@@ -416,7 +416,7 @@ fn http_probe_rejects_curl_8_3_and_dev_versions_before_connecting() {
         "curl",
         "if [ \"$1\" = '--version' ]; then printf 'curl 8.4.0-DEV (fixture)\\n'; exit 0; fi\nexit 99",
     );
-    let dev = finrod()
+    let dev = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .args(["http-probe", "--loopback", "http://127.0.0.1:1/test"])
         .output()
@@ -434,7 +434,7 @@ fn http_probe_rejects_long_tmpdir_and_reserved_3ffe_ipv6() {
         long.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     }
     fs::create_dir_all(&long).unwrap();
-    let output = finrod()
+    let output = engram_lens()
         .env("TMPDIR", &long)
         .args(["http-probe", "--loopback", "http://127.0.0.1:1/test"])
         .output()
@@ -448,7 +448,7 @@ fn http_probe_rejects_long_tmpdir_and_reserved_3ffe_ipv6() {
 
     // 3ffe::1 is IANA-reserved and must be rejected before checking for curl on PATH.
     let empty = tempfile::tempdir().unwrap();
-    let reserved = finrod()
+    let reserved = engram_lens()
         .env("PATH", empty.path())
         .args(["http-probe", "https://[3ffe::1]/"])
         .output()
@@ -462,7 +462,7 @@ fn http_probe_rejects_long_tmpdir_and_reserved_3ffe_ipv6() {
 fn http_probe_preserves_pre_deadline_curl_exit_28_across_post_exit_drain() {
     let dir = tempfile::tempdir().unwrap();
     // Spawn a setsid helper holding stdout open so post-exit drain runs for 50ms past the deadline,
-    // while curl itself exits 28 BEFORE the deadline. Finrod must preserve exit 28, not flip to 124.
+    // while curl itself exits 28 BEFORE the deadline. engram-lens must preserve exit 28, not flip to 124.
     stub(
         dir.path(),
         "curl",
@@ -471,7 +471,7 @@ setsid sleep 0.2 </dev/null &
 sleep 0.16
 exit 28"#,
     );
-    let output = finrod()
+    let output = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .args([
             "--timeout-ms",
@@ -504,7 +504,7 @@ import os, resource, sys
 resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
 os.execv(sys.argv[1], [sys.argv[1], "--max-lines", "5", "read"] + [sys.argv[2]] * 30)
 "#,
-            env!("CARGO_BIN_EXE_finrod"),
+            env!("CARGO_BIN_EXE_engram-lens"),
             file.to_str().unwrap(),
         ])
         .output()
@@ -524,7 +524,7 @@ fn read_validates_trailing_paths_and_avoids_synthetic_newline_on_truncation() {
     fs::write(dir.path().join("b"), "there\n").unwrap();
 
     // Missing trailing path must fail with exit 2 and name the path even under --max-lines 1.
-    let missing = finrod()
+    let missing = engram_lens()
         .current_dir(dir.path())
         .args(["--max-lines", "1", "read", "a", "no-such-file.txt"])
         .output()
@@ -536,7 +536,7 @@ fn read_validates_trailing_paths_and_avoids_synthetic_newline_on_truncation() {
     // Directory input must fail with exit 2 and name the path.
     let sub = dir.path().join("subdir");
     fs::create_dir(&sub).unwrap();
-    let dir_read = finrod()
+    let dir_read = engram_lens()
         .current_dir(dir.path())
         .args(["read", "subdir"])
         .output()
@@ -549,7 +549,7 @@ fn read_validates_trailing_paths_and_avoids_synthetic_newline_on_truncation() {
     );
 
     // Unterminated file `a` must not get a synthetic `\n` when `b` cannot start within --max-lines 2.
-    let capped = finrod()
+    let capped = engram_lens()
         .current_dir(dir.path())
         .args(["--max-lines", "2", "read", "a", "b"])
         .output()
@@ -565,19 +565,31 @@ fn previously_untested_subcommands_and_modes_work() {
     fs::write(dir.path().join("lib.rs"), "fn alpha() {}\nfn BETA() {}\n").unwrap();
 
     // tree, disk, loc, ast
-    let tree = finrod().args(["tree"]).arg(dir.path()).output().unwrap();
+    let tree = engram_lens()
+        .args(["tree"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
     assert!(tree.status.success(), "{:?}", tree.stderr);
     assert!(String::from_utf8_lossy(&tree.stdout).contains("lib.rs"));
 
-    let disk = finrod().args(["disk"]).arg(dir.path()).output().unwrap();
+    let disk = engram_lens()
+        .args(["disk"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
     assert!(disk.status.success(), "{:?}", disk.stderr);
     assert!(!disk.stdout.is_empty());
 
-    let loc = finrod().args(["loc"]).arg(dir.path()).output().unwrap();
+    let loc = engram_lens()
+        .args(["loc"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
     assert!(loc.status.success(), "{:?}", loc.stderr);
     assert!(String::from_utf8_lossy(&loc.stdout).contains("Rust"));
 
-    let ast = finrod()
+    let ast = engram_lens()
         .args(["ast", "--lang", "rust", "fn $NAME() {}"])
         .arg(dir.path())
         .output()
@@ -593,11 +605,11 @@ fn previously_untested_subcommands_and_modes_work() {
             ":1",
         ),
     ] {
-        let out = finrod().args(args).arg(dir.path()).output().unwrap();
+        let out = engram_lens().args(args).arg(dir.path()).output().unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
     }
-    let exists = finrod()
+    let exists = engram_lens()
         .args(["search", "--mode", "exists", "--glob", "*.rs", "alpha"])
         .arg(dir.path())
         .output()
@@ -606,7 +618,7 @@ fn previously_untested_subcommands_and_modes_work() {
     assert!(exists.stdout.is_empty());
 
     // json --raw --exit-status via stdin
-    let mut jchild = finrod()
+    let mut jchild = engram_lens()
         .args(["json", "--raw", "--exit-status", ".msg"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -640,14 +652,14 @@ fn previously_untested_subcommands_and_modes_work() {
     assert!(git(&["add", "lib.rs"]).status.success());
     assert!(git(&["commit", "-q", "-m", "init"]).status.success());
     fs::write(dir.path().join("lib.rs"), "fn alpha() {}\nfn gamma() {}\n").unwrap();
-    let diff = finrod()
+    let diff = engram_lens()
         .args(["git-state", "--mode", "diff", "--path"])
         .arg(dir.path())
         .output()
         .unwrap();
     assert!(diff.status.success());
     assert!(String::from_utf8_lossy(&diff.stdout).contains("lib.rs"));
-    let wt = finrod()
+    let wt = engram_lens()
         .args(["git-state", "--mode", "worktrees", "--path"])
         .arg(dir.path())
         .output()
@@ -657,7 +669,7 @@ fn previously_untested_subcommands_and_modes_work() {
 
     // missing backend returns 127
     let empty = tempfile::tempdir().unwrap();
-    let missing_rg = finrod()
+    let missing_rg = engram_lens()
         .env("PATH", empty.path())
         .args(["search", "alpha"])
         .arg(dir.path())
@@ -671,7 +683,7 @@ fn previously_untested_subcommands_and_modes_work() {
 #[test]
 fn run_check_supports_check_and_clippy_and_rejects_missing_manifest() {
     let dir = tempfile::tempdir().unwrap();
-    let no_manifest = finrod()
+    let no_manifest = engram_lens()
         .args(["run-check", "check", "--path"])
         .arg(dir.path())
         .output()
@@ -684,7 +696,7 @@ fn run_check_supports_check_and_clippy_and_rejects_missing_manifest() {
     stub(&bin, "cargo", "printf '%s\\n' \"$*\"");
     fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
     for recipe in ["check", "clippy"] {
-        let out = finrod()
+        let out = engram_lens()
             .env("PATH", path_with_sys(&bin))
             .args(["run-check", recipe, "--path"])
             .arg(dir.path())

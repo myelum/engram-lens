@@ -138,7 +138,7 @@ pub(crate) enum GitMode {
     Worktrees,
 }
 
-/// Cargo subcommands that Finrod can run in a trusted, explicitly selected project.
+/// Cargo subcommands that engram-lens can run in a trusted, explicitly selected project.
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum Recipe {
     Check,

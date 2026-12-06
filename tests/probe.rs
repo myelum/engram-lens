@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn finrod() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_finrod"))
+fn engram_lens() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_engram-lens"))
 }
 
 fn success(output: Output) -> (String, String) {
@@ -79,7 +79,7 @@ fn pdf_text_labels_blank_middle_and_final_pages_within_byte_caps() {
     write_pdf(&path, &["FIRST PAGE", "", "THIRD PAGE", ""]);
     let pages = ["--from", "1", "--to", "4"];
     let (text, _) = success(
-        finrod()
+        engram_lens()
             .args(["pdf-text"])
             .args(pages)
             .arg(&path)
@@ -102,7 +102,7 @@ fn pdf_text_labels_blank_middle_and_final_pages_within_byte_caps() {
     assert!(text.contains("FIRST PAGE") && text.contains("THIRD PAGE"));
     let exact = text.len().to_string();
     let (uncut, _) = success(
-        finrod()
+        engram_lens()
             .args(["--max-bytes", &exact, "pdf-text"])
             .args(pages)
             .arg(&path)
@@ -112,7 +112,7 @@ fn pdf_text_labels_blank_middle_and_final_pages_within_byte_caps() {
     assert_eq!(uncut, text);
     let over = (text.len() - 1).to_string();
     let (cut, err) = success(
-        finrod()
+        engram_lens()
             .args(["--max-bytes", &over, "pdf-text"])
             .args(pages)
             .arg(&path)
@@ -128,7 +128,7 @@ fn pdf_info_reads_the_page_count_from_a_local_file_named_like_a_flag() {
     let fixture = tempfile::tempdir().unwrap();
     sample_pdf(&fixture.path().join("-sample.pdf"));
     let (text, _) = success(
-        finrod()
+        engram_lens()
             .current_dir(fixture.path())
             .args(["pdf-info", "--", "-sample.pdf"])
             .output()
@@ -146,7 +146,7 @@ fn pdf_text_returns_requested_pages_with_numbered_labels() {
     let path = fixture.path().join("sample.pdf");
     sample_pdf(&path);
     let (text, _) = success(
-        finrod()
+        engram_lens()
             .args(["pdf-text", "--from", "2", "--to", "2"])
             .arg(&path)
             .output()
@@ -154,7 +154,7 @@ fn pdf_text_returns_requested_pages_with_numbered_labels() {
     );
     assert!(text.starts_with("== page 2 ==\n") && text.contains("SECOND PAGE"));
     assert!(!text.contains("FIRST PAGE") && !text.contains("== page 3 =="));
-    let (default, _) = success(finrod().arg("pdf-text").arg(path).output().unwrap());
+    let (default, _) = success(engram_lens().arg("pdf-text").arg(path).output().unwrap());
     assert!(default.contains("== page 3 ==") && !default.contains("FOURTH PAGE"));
 }
 
@@ -164,7 +164,7 @@ fn pdf_text_counts_page_labels_against_the_line_limit() {
     let path = fixture.path().join("sample.pdf");
     sample_pdf(&path);
     let (text, err) = success(
-        finrod()
+        engram_lens()
             .args(["--max-lines", "1", "pdf-text"])
             .arg(path)
             .output()
@@ -186,11 +186,11 @@ fn http_probe_rejects_nonpublic_or_unencrypted_targets_by_default() {
         "http://example.test/",
         "https://user:pass@example.test/",
     ] {
-        let result = finrod().args(["http-probe", url]).output().unwrap();
+        let result = engram_lens().args(["http-probe", url]).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{url}");
         let error = String::from_utf8_lossy(&result.stderr);
         assert!(
-            error.starts_with("finrod: ") && !error.contains("user:pass"),
+            error.starts_with("engram-lens: ") && !error.contains("user:pass"),
             "{error}"
         );
     }
@@ -228,7 +228,7 @@ exit 87
     for path in [resolver, curl] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut cmd = finrod();
+    let mut cmd = engram_lens();
     cmd.env("PATH", root.path());
     (root, cmd)
 }
@@ -302,7 +302,7 @@ fn http_probe_keeps_404_distinct_from_transport_failure_and_omits_headers() {
         "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 7\r\nSet-Cookie: synthetic-proof\r\n\r\nmissing",
     );
     let (body, err) = success(
-        finrod()
+        engram_lens()
             .args(["http-probe", "--loopback", &url])
             .output()
             .unwrap(),
@@ -318,7 +318,7 @@ fn http_probe_head_does_not_follow_redirects_or_print_response_headers() {
         "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: http://127.0.0.1:1/not-followed\r\n\r\n",
     );
     let (body, err) = success(
-        finrod()
+        engram_lens()
             .args(["http-probe", "--loopback", "--head", &url])
             .output()
             .unwrap(),
@@ -331,7 +331,7 @@ fn http_probe_head_does_not_follow_redirects_or_print_response_headers() {
 fn http_probe_rejects_an_oversize_response_but_still_reports_status() {
     let (url, server) =
         local_response("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10000000\r\n\r\n");
-    let output = finrod()
+    let output = engram_lens()
         .args(["http-probe", "--loopback", &url])
         .output()
         .unwrap();

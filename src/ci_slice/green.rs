@@ -39,12 +39,7 @@ fn is_valid_cargo_finished(rest: &str) -> bool {
             return false;
         }
         let opts = &head[open + 1..head.len() - 1];
-        if opts.is_empty()
-            || !opts
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'+' | b'-' | b'_' | b','))
-            || contains_suspicious_word(opts)
-        {
+        if !is_valid_cargo_opts(opts) {
             return false;
         }
         head = head[..open].trim();
@@ -116,8 +111,9 @@ fn is_valid_nextest_ok(rest: &str) -> bool {
     {
         return false;
     }
-    let (mut passed_val, mut skipped_val) = (None::<u64>, None::<u64>);
-    let (mut seen_failed, mut seen_timed, mut seen_leaked) = (false, false, false);
+    let mut passed_val = None::<u64>;
+    let (mut seen_skipped, mut seen_failed, mut seen_timed, mut seen_leaked) =
+        (false, false, false, false);
     for clause in clauses.split(',').map(str::trim) {
         if let Some(num) = clause.strip_suffix(" timed out") {
             if seen_timed || parse_ascii_u64(num) != Some(0) {
@@ -131,16 +127,13 @@ fn is_valid_nextest_ok(rest: &str) -> bool {
         };
         match label {
             "passed" if passed_val.is_none() => passed_val = Some(n),
-            "skipped" if skipped_val.is_none() => skipped_val = Some(n),
+            "skipped" if !seen_skipped => seen_skipped = true,
             "failed" if n == 0 && !seen_failed => seen_failed = true,
-            "leaked" if n == 0 && !seen_leaked => seen_leaked = true,
+            "leaked" | "leaky" if n == 0 && !seen_leaked => seen_leaked = true,
             _ => return false,
         }
     }
-    let Some(passed) = passed_val else {
-        return false;
-    };
-    passed.checked_add(skipped_val.unwrap_or(0)) == Some(total_run)
+    passed_val == Some(total_run)
 }
 
 fn is_valid_pytest_ok(line: &str) -> bool {
@@ -239,7 +232,18 @@ fn parse_count_label(clause: &str) -> Option<(u64, &str)> {
     parts.next().is_none().then_some((n, label))
 }
 
-fn is_valid_ident(name: &str) -> bool {
+fn is_valid_cargo_opts(opts: &str) -> bool {
+    matches!(
+        opts,
+        "unoptimized"
+            | "optimized"
+            | "debuginfo"
+            | "unoptimized + debuginfo"
+            | "optimized + debuginfo"
+    )
+}
+
+pub(crate) fn is_valid_ident(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

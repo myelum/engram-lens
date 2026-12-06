@@ -71,13 +71,29 @@ where
         return Err(reason);
     }
     #[cfg(unix)]
-    if let Some(pwd_os) = env_lookup("PWD") {
+    if let Some(pwd_os) = env_lookup("PWD")
+        && !pwd_os.is_empty()
+    {
         let pwd = PathBuf::from(pwd_os);
-        if pwd.is_absolute()
-            && same_directory(&pwd, &cwd)
-            && let Some(reason) = check_no_egress_sentinel(&pwd).offline_reason()
-        {
-            return Err(reason);
+        if !pwd.is_absolute() {
+            return Err(format!(
+                "offline mode (fail-closed): cannot verify relative PWD {}",
+                pwd.display()
+            ));
+        }
+        match compare_directories(&pwd, &cwd) {
+            DirCompare::Same => {
+                if let Some(reason) = check_no_egress_sentinel(&pwd).offline_reason() {
+                    return Err(reason);
+                }
+            }
+            DirCompare::Different => {}
+            DirCompare::Indeterminate(reason) => {
+                return Err(format!(
+                    "offline mode (fail-closed): cannot verify PWD {}: {reason}",
+                    pwd.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -276,12 +292,42 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn same_directory(a: &Path, b: &Path) -> bool {
+enum DirCompare {
+    Same,
+    Different,
+    Indeterminate(String),
+}
+
+#[cfg(unix)]
+fn compare_directories(pwd: &Path, cwd: &Path) -> DirCompare {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
-        return false;
+    let mp = match fs::metadata(pwd) {
+        Ok(m) => m,
+        Err(err) => return DirCompare::Indeterminate(format!("metadata failed: {err}")),
     };
-    ma.is_dir() && mb.is_dir() && ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    if !mp.is_dir() {
+        return DirCompare::Indeterminate("path is not a directory".to_owned());
+    }
+    let mc = match fs::metadata(cwd) {
+        Ok(m) => m,
+        Err(err) => {
+            return DirCompare::Indeterminate(format!(
+                "metadata failed for current_dir {}: {err}",
+                cwd.display()
+            ));
+        }
+    };
+    if !mc.is_dir() {
+        return DirCompare::Indeterminate(format!(
+            "current_dir {} is not a directory",
+            cwd.display()
+        ));
+    }
+    if mp.dev() == mc.dev() && mp.ino() == mc.ino() {
+        DirCompare::Same
+    } else {
+        DirCompare::Different
+    }
 }
 
 #[cfg(test)]
@@ -488,9 +534,42 @@ mod tests {
         assert!(
             check_egress_allowed_with(
                 |name| (name == "PWD").then(|| protected.as_os_str().to_os_string()),
-                Ok(other_open),
+                Ok(other_open.clone()),
             )
             .is_ok()
         );
+
+        // Empty PWD is ignored when CWD is clear.
+        assert!(
+            check_egress_allowed_with(
+                |name| (name == "PWD").then(|| OsString::from("")),
+                Ok(other_open.clone()),
+            )
+            .is_ok()
+        );
+
+        // Nonexistent, relative, non-directory, or symlink-loop PWD MUST fail closed.
+        let regular_file = tmp.path().join("plain-file");
+        fs::write(&regular_file, "x").expect("regular file");
+        let loop_a = tmp.path().join("pwd-loop-a");
+        let loop_b = tmp.path().join("pwd-loop-b");
+        symlink(&loop_b, &loop_a).expect("loop a");
+        symlink(&loop_a, &loop_b).expect("loop b");
+        for bad_pwd in [
+            OsString::from("/nonexistent/indeterminate-path"),
+            OsString::from("relative/pwd"),
+            regular_file.as_os_str().to_os_string(),
+            loop_a.as_os_str().to_os_string(),
+        ] {
+            let err = check_egress_allowed_with(
+                |name| (name == "PWD").then(|| bad_pwd.clone()),
+                Ok(other_open.clone()),
+            )
+            .expect_err("indeterminate PWD must fail closed");
+            assert!(
+                err.contains("fail-closed") && err.contains("PWD"),
+                "bad_pwd={bad_pwd:?}: {err}"
+            );
+        }
     }
 }

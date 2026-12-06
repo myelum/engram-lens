@@ -35,6 +35,7 @@ pub(crate) enum CargoFinal {
     Unresolved {
         has_failure: bool,
         fallback_failure: FailureHints,
+        rendered_truncated: bool,
     },
 }
 
@@ -68,6 +69,7 @@ pub(crate) struct CargoJsonTracker {
     specific_error_count: usize,
     primary_error: Option<PrimaryError>,
     rendered_lines: Vec<String>,
+    rendered_truncated: bool,
 }
 
 impl CargoJsonTracker {
@@ -159,7 +161,8 @@ impl CargoJsonTracker {
             "warning" | "note" | "help" => CargoLineResult::BenignJson,
             "failure-note" => {
                 self.saw_failure_note = true;
-                let lines = collect_rendered(msg);
+                let (lines, truncated) = collect_rendered(msg);
+                self.rendered_truncated |= truncated;
                 self.push_rendered(&lines);
                 let raw = msg
                     .get("message")
@@ -176,7 +179,9 @@ impl CargoJsonTracker {
                 if l == "ice" {
                     self.saw_ice = true;
                 }
-                let (hints, lines, raw_msg, summary_text) = extract_compiler_message(msg, l);
+                let (hints, lines, raw_msg, summary_text, truncated) =
+                    extract_compiler_message(msg, l);
+                self.rendered_truncated |= truncated;
                 let is_summary_only = hints.primary_file.is_none()
                     && hints.error_code.is_none()
                     && (raw_msg.starts_with("aborting due to")
@@ -215,6 +220,7 @@ impl CargoJsonTracker {
     fn push_rendered(&mut self, lines: &[String]) {
         for line in lines {
             if self.rendered_lines.len() >= MAX_RENDERED_LINES {
+                self.rendered_truncated = true;
                 break;
             }
             self.rendered_lines.push(line.clone());
@@ -232,6 +238,7 @@ impl CargoJsonTracker {
             && !self.saw_failure_note
             && !self.saw_unknown_or_malformed
             && !self.saw_plain_text
+            && !self.rendered_truncated
             && !input_truncated
             && !malformed_escape;
         if clean_eligible {
@@ -246,36 +253,49 @@ impl CargoJsonTracker {
                 && !self.saw_failure_note
                 && !self.saw_unknown_or_malformed
                 && !self.saw_plain_text
+                && !self.rendered_truncated
                 && !input_truncated
                 && !malformed_escape;
             if short_circuit {
                 // P1-5: place the selected specific error's rendered lines FIRST so primary
                 // priority always goes to the specific diagnostic rather than summary-only lines.
                 let mut ordered = primary.rendered_lines;
+                let mut merge_truncated = false;
                 for line in self.rendered_lines {
+                    if ordered.contains(&line) {
+                        continue;
+                    }
                     if ordered.len() >= MAX_RENDERED_LINES {
+                        merge_truncated = true;
                         break;
                     }
-                    if !ordered.contains(&line) {
-                        ordered.push(line);
-                    }
+                    ordered.push(line);
                 }
-                return CargoFinal::ResolvedError {
-                    failure: primary.failure,
-                    rendered_lines: ordered,
-                    anchor_line: primary.line_no,
-                    anchor_text: primary.anchor_text,
+                if !merge_truncated {
+                    return CargoFinal::ResolvedError {
+                        failure: primary.failure,
+                        rendered_lines: ordered,
+                        anchor_line: primary.line_no,
+                        anchor_text: primary.anchor_text,
+                    };
+                }
+                return CargoFinal::Unresolved {
+                    has_failure: true,
+                    fallback_failure: primary.failure,
+                    rendered_truncated: true,
                 };
             }
             return CargoFinal::Unresolved {
                 has_failure: true,
                 fallback_failure: primary.failure,
+                rendered_truncated: self.rendered_truncated,
             };
         }
         let has_failure = self.ever_failed_build || self.error_count > 0 || self.saw_failure_note;
         CargoFinal::Unresolved {
             has_failure,
             fallback_failure: FailureHints::default(),
+            rendered_truncated: self.rendered_truncated,
         }
     }
 }
@@ -301,31 +321,42 @@ fn trim_ascii_ws(mut raw: &[u8]) -> &[u8] {
     raw
 }
 
-fn collect_rendered(msg: &HashMap<String, JsonValue>) -> Vec<String> {
+fn collect_rendered(msg: &HashMap<String, JsonValue>) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     if let Some(rendered) = msg.get("rendered").and_then(JsonValue::as_str) {
-        for rline in rendered.lines().take(MAX_RENDERED_LINES) {
+        let mut lines = rendered.lines();
+        for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
             let cleaned = clean_line(rline).text;
             if !cleaned.trim().is_empty() {
                 out.push(cleaned);
             }
         }
+        if lines.next().is_some() {
+            truncated = true;
+        }
     }
     if out.is_empty()
         && let Some(raw) = msg.get("message").and_then(JsonValue::as_str)
     {
-        let cleaned = clean_line(raw).text;
-        if !cleaned.trim().is_empty() {
-            out.push(cleaned);
+        let mut lines = raw.lines();
+        for rline in lines.by_ref().take(MAX_RENDERED_LINES) {
+            let cleaned = clean_line(rline).text;
+            if !cleaned.trim().is_empty() {
+                out.push(cleaned);
+            }
+        }
+        if lines.next().is_some() {
+            truncated = true;
         }
     }
-    out
+    (out, truncated)
 }
 
 fn extract_compiler_message(
     msg: &HashMap<String, JsonValue>,
     level: &str,
-) -> (FailureHints, Vec<String>, String, String) {
+) -> (FailureHints, Vec<String>, String, String, bool) {
     let mut error_code = msg
         .get("code")
         .and_then(JsonValue::as_object)
@@ -366,7 +397,7 @@ fn extract_compiler_message(
         Some(code) => format!("error[{code}]: {display_msg}"),
         None => format!("error: {display_msg}"),
     });
-    let lines = collect_rendered(msg);
+    let (lines, truncated) = collect_rendered(msg);
     (
         FailureHints {
             error_code,
@@ -377,6 +408,7 @@ fn extract_compiler_message(
         lines,
         raw_msg,
         summary_text,
+        truncated,
     )
 }
 

@@ -6,12 +6,12 @@ use super::{
     cargo_json::{CargoJsonTracker, CargoLineResult},
     check_deadline,
     detect::{
-        classify_anchor, extract_anchor_snippet, find_embedded_anchor_offset, is_noise_line,
-        is_warning_continuation, is_warning_start,
+        classify_anchor, harvest_overflow_segment, is_warning_continuation, is_warning_start,
     },
     envelope::truncate_utf8,
     green::is_green_signal,
     hints::HintExtractor,
+    noise::is_noise_line,
     sha256::Sha256,
 };
 use std::{collections::VecDeque, io, time::Instant};
@@ -139,22 +139,11 @@ impl Scanner {
         }
         let lossy = String::from_utf8_lossy(&self.overflow_tail);
         for cr_seg in lossy.split('\r') {
-            let cleaned_seg = clean_line(cr_seg).text;
-            if classify_anchor(&cleaned_seg).is_some() {
-                // P1-3: center the 512B snippet on the matched marker so reclassification keeps it.
-                let snippet = extract_anchor_snippet(&cleaned_seg, 512);
+            let cleaned = clean_line(cr_seg);
+            self.ansi_stripped |= cleaned.had_ansi;
+            self.malformed_escape |= cleaned.malformed_escape;
+            for snippet in harvest_overflow_segment(&cleaned.text, 512) {
                 record_overflow_anchor(&mut self.overflow_anchors, &snippet);
-                continue;
-            }
-            let mut offset = 0usize;
-            while offset < cr_seg.len() {
-                let Some(rel) = find_embedded_anchor_offset(&cr_seg[offset..]) else {
-                    break;
-                };
-                let abs = offset + rel;
-                let (snippet, _) = truncate_utf8(&cr_seg[abs..], 512);
-                record_overflow_anchor(&mut self.overflow_anchors, snippet.trim());
-                offset = abs + cr_seg[abs..].chars().next().map_or(1, char::len_utf8);
             }
         }
     }

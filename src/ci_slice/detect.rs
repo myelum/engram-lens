@@ -1,9 +1,7 @@
-//! Strict noise/warning classification and failure anchor detection.
+//! Warning-block tracking and unified failure anchor classification + overflow snippet extraction.
 
-use super::{
-    envelope::truncate_utf8,
-    green::{contains_suspicious_word, is_valid_duration, parse_ascii_u64},
-};
+use super::{envelope::truncate_utf8, green::parse_ascii_u64};
+use std::ops::Range;
 
 pub(crate) const EXCEPTIONS: &[&str] = &[
     "AssertionError",
@@ -19,103 +17,43 @@ pub(crate) const EXCEPTIONS: &[&str] = &[
     "RuntimeError",
 ];
 
-/// Returns `true` ONLY for strictly validated build/progress/passing-test noise lines.
-pub(crate) fn is_noise_line(line: &str) -> bool {
-    let t = line.trim();
-    if t.is_empty() || contains_suspicious_word(t) {
-        return false;
-    }
-    if is_cargo_crate_progress(t) {
-        return true;
-    }
-    const EXACT_PREFIXES: &[&str] = &[
-        "Updating crates.io",
-        "Blocking waiting for file lock",
-        "Building [",
-        "PASS [",
-        "SKIP [",
-        "Starting ",
-        "Running unittests ",
-        "Running tests/",
-        "Doc-tests ",
-        "##[group]",
-        "##[endgroup]",
-        "##[command]",
-        "Current runner version:",
-        "Post job cleanup",
-        "Cache restored from key",
-        "bun install",
-        "Resolving dependencies",
-        "Saved lockfile",
-        "Using cached ",
-        "Installing collected packages:",
-        "cachedir:",
-        "rootdir:",
-        "plugins:",
-        "✓ ",
-        "✔ ",
-    ];
-    if EXACT_PREFIXES.iter().any(|p| t.starts_with(p)) {
-        return true;
-    }
-    if t.starts_with("test ") && (t.ends_with(" ... ok") || t.ends_with(" ... ignored")) {
-        return true;
-    }
-    if t.starts_with("running ") && (t.ends_with(" tests") || t.ends_with(" test")) {
-        return true;
-    }
-    t.contains(" PASSED [") || t.ends_with(" PASSED")
+/// Unified classification match carrying the exact byte span (in the trimmed line)
+/// that triggered failure detection, plus any second required prefix/token span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AnchorMatch {
+    pub kind: &'static str,
+    pub required_prefix: Option<Range<usize>>,
+    pub span: Range<usize>,
+    pub anchor_at_end: bool,
 }
 
-/// Strictly match Cargo's `Verb <crate> v<semver> [(<path>)]` or `Verb <N> crates/packages`.
-fn is_cargo_crate_progress(t: &str) -> bool {
-    const CARGO_VERBS: &[&str] = &[
-        "Compiling ",
-        "Checking ",
-        "Downloading ",
-        "Downloaded ",
-        "Locking ",
-        "Adding ",
-        "Removing ",
-        "Fresh ",
-        "Dirty ",
-        "Packaging ",
-        "Archiving ",
-        "Documenting ",
-        "Fetching ",
-        "Unpacking ",
-    ];
-    let Some(rest) = CARGO_VERBS.iter().find_map(|v| t.strip_prefix(v)) else {
-        return false;
-    };
-    let mut parts = rest.splitn(3, ' ');
-    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    let tail = parts.next().map(str::trim).unwrap_or("");
-    let valid_crate = !first.is_empty()
-        && first
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    let valid_ver = second.starts_with('v')
-        && second.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-        && second[1..]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
-    let valid_tail = tail.is_empty()
-        || (tail.starts_with('(') && tail.ends_with(')') && !tail[1..tail.len() - 1].contains(')'));
-    if valid_crate && valid_ver && valid_tail {
-        return true;
+impl AnchorMatch {
+    fn single(kind: &'static str, span: Range<usize>) -> Self {
+        Self {
+            kind,
+            required_prefix: None,
+            span,
+            anchor_at_end: false,
+        }
     }
-    let valid_count = parse_ascii_u64(first).is_some();
-    let valid_unit = matches!(second, "crate" | "crates" | "package" | "packages");
-    let count_tail_ok = tail.is_empty()
-        || (tail.starts_with('(')
-            && tail
-                .rsplit_once(" in ")
-                .is_some_and(|(_, d)| is_valid_duration(d.trim())))
-        || tail == "to latest compatible versions";
-    valid_count && valid_unit && count_tail_ok
+
+    fn two_part(kind: &'static str, required_prefix: Range<usize>, span: Range<usize>) -> Self {
+        Self {
+            kind,
+            required_prefix: Some(required_prefix),
+            span,
+            anchor_at_end: false,
+        }
+    }
+
+    fn end_anchored(kind: &'static str, required_prefix: Range<usize>, span: Range<usize>) -> Self {
+        Self {
+            kind,
+            required_prefix: Some(required_prefix),
+            span,
+            anchor_at_end: true,
+        }
+    }
 }
 
 pub(crate) fn is_warning_start(line: &str) -> bool {
@@ -143,204 +81,483 @@ pub(crate) fn is_warning_continuation(line: &str) -> bool {
     digits_end > 0 && t[digits_end..].trim_start().starts_with('|')
 }
 
-/// Find the byte offset of an embedded failure anchor inside an oversized overflow suffix.
-pub(crate) fn find_embedded_anchor_offset(text: &str) -> Option<usize> {
-    const MARKERS: &[&str] = &[
+/// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.
+pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
+    classify_anchor_match(line).map(|m| m.kind)
+}
+
+/// Single authoritative failure anchor classifier returning both anchor kind and matched byte span.
+pub(crate) fn classify_anchor_match(line: &str) -> Option<AnchorMatch> {
+    let t = line.trim();
+    if t.is_empty() || is_warning_start(t) {
+        return None;
+    }
+    if let Some(m) = match_prefix_any(t, "cargo_error", &["error[", "error:"]) {
+        return Some(m);
+    }
+    if let Some(m) = match_prefix_any(t, "gha_error", &["##[error]", "::error"]) {
+        return Some(m);
+    }
+    if let Some(m) = classify_test_failure(t) {
+        return Some(m);
+    }
+    if t.starts_with("thread '")
+        && let Some(pos) = t.find(" panicked at ")
+    {
+        return Some(AnchorMatch::two_part(
+            "rust_panic",
+            0.."thread '".len(),
+            pos..pos + " panicked at ".len(),
+        ));
+    }
+    if let Some(span) = find_win_error_span(t) {
+        return Some(AnchorMatch::single("win_error", span));
+    }
+    if let Some(pos) = t.find("error TS") {
+        return Some(AnchorMatch::single("ts_error", pos..pos + "error TS".len()));
+    }
+    if let Some(m) = classify_py_error(t) {
+        return Some(m);
+    }
+    if let Some(pos) = t.find("Process completed with exit code ")
+        && !t.ends_with("exit code 0.")
+    {
+        return Some(AnchorMatch::single(
+            "gha_error",
+            pos..pos + "Process completed with exit code ".len(),
+        ));
+    }
+    classify_generic_failure(t)
+}
+
+/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified anchor line,
+/// anchored on the exact byte span returned by `classify_anchor_match` so reclassification
+/// never loses the failure marker.
+pub(crate) fn extract_anchor_snippet(
+    cleaned: &str,
+    matched: &AnchorMatch,
+    max_len: usize,
+) -> String {
+    let t = cleaned.trim();
+    if t.len() <= max_len {
+        return t.to_owned();
+    }
+    if matched.anchor_at_end {
+        let suffix = &t[matched.span.start..matched.span.end];
+        let sep = "...";
+        let head_budget = max_len.saturating_sub(suffix.len() + sep.len());
+        let (head, _) = truncate_utf8(t, head_budget.min(matched.span.start));
+        return format!("{head}{sep}{suffix}");
+    }
+    if let Some(req) = matched.required_prefix.clone() {
+        let (first, second) = if req.start <= matched.span.start {
+            (req, matched.span.clone())
+        } else {
+            (matched.span.clone(), req)
+        };
+        if second.end <= first.start + max_len {
+            let (slice, _) = truncate_utf8(&t[first.start..], max_len);
+            return slice.trim().to_owned();
+        }
+        let sep = if matched.kind == "rust_panic" {
+            "...'"
+        } else {
+            " ... "
+        };
+        let first_len = first.end - first.start;
+        let second_len = second.end - second.start;
+        let tail_min = second_len.min(max_len.saturating_sub(sep.len() + first_len));
+        let head_max = max_len.saturating_sub(sep.len() + tail_min);
+        let head_budget = first_len
+            .max(64.min(max_len / 4))
+            .min(head_max)
+            .min(second.start - first.start);
+        let (head, _) = truncate_utf8(&t[first.start..], head_budget);
+        let tail_budget = max_len.saturating_sub(head.len() + sep.len());
+        let (tail, _) = truncate_utf8(&t[second.start..], tail_budget);
+        return format!("{head}{sep}{tail}");
+    }
+    let (slice, _) = truncate_utf8(&t[matched.span.start..], max_len);
+    slice.trim().to_owned()
+}
+
+/// Harvest bounded anchor snippets from a single cleaned CR-delimited overflow segment.
+/// Uses `classify_anchor_match` as the single source of truth so every classified failure
+/// preserves its exact identifying marker, and also discovers start-anchored failures
+/// embedded mid-segment after raw overflow padding.
+pub(crate) fn harvest_overflow_segment(cleaned_seg: &str, max_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let t = cleaned_seg.trim();
+    if t.is_empty() {
+        return out;
+    }
+    let mut offset = 0usize;
+    for _ in 0..16 {
+        if offset >= t.len() {
+            break;
+        }
+        let slice = &t[offset..];
+        let Some(matched) = classify_anchor_match(slice) else {
+            harvest_embedded_starts(slice, max_len, &mut out);
+            break;
+        };
+        out.push(extract_anchor_snippet(slice, &matched, max_len));
+        let advance = matched.span.end.max(1);
+        offset = next_char_boundary(t, offset.saturating_add(advance));
+    }
+    out
+}
+
+fn harvest_embedded_starts(text: &str, max_len: usize, out: &mut Vec<String>) {
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let Some(rel) = find_embedded_start_offset(&text[offset..]) else {
+            break;
+        };
+        let abs = offset + rel;
+        let cand = &text[abs..];
+        if let Some(matched) = classify_anchor_match(cand) {
+            out.push(extract_anchor_snippet(cand, &matched, max_len));
+            let advance = matched.span.end.max(1);
+            offset = next_char_boundary(text, abs.saturating_add(advance));
+        } else {
+            offset = next_char_boundary(text, abs + 1);
+        }
+    }
+}
+
+fn find_embedded_start_offset(text: &str) -> Option<usize> {
+    const START_PREFIXES: &[&str] = &[
         "error[",
         "error:",
+        "##[error]",
+        "::error",
         "FAIL [",
         "TIMEOUT [",
         "LEAK [",
         "FAIL ",
         "FAILED ",
         "(fail) ",
-        "test result: FAILED",
-        "panicked at ",
-        "##[error]",
-        "::error",
-        "ERROR_",
-        "STATUS_",
-        "os error ",
-        "Segmentation fault",
-        "undefined reference to ",
-        "ld: error:",
-        "fatal:",
-        "SIGSEGV",
-        "SIGABRT",
-        "SIGBUS",
-        "SIGKILL",
-        "SIGILL",
-        "exit status: ",
-        "exit code: ",
-        "Diff in ",
+        "test result:",
+        "test ",
+        "Summary [",
+        "===",
+        "thread '",
         "Traceback (most recent call last):",
-        "error TS",
+        "E       ",
+        "UnhandledPromiseRejection",
+        "fatal:",
+        "Diff in ",
+        "Found ",
     ];
-    MARKERS.iter().filter_map(|m| text.find(m)).min()
+    let static_min = START_PREFIXES.iter().filter_map(|p| text.find(p)).min();
+    let exc_min = EXCEPTIONS
+        .iter()
+        .filter_map(|e| {
+            let mut pos = 0;
+            while let Some(rel) = text[pos..].find(e) {
+                let idx = pos + rel;
+                if text[idx + e.len()..].starts_with(':') {
+                    return Some(idx);
+                }
+                pos = idx + e.len();
+            }
+            None
+        })
+        .min();
+    match (static_min, exc_min) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
-/// Extract a UTF-8-safe `<= max_len` snippet from an already-classified long anchor line,
-/// centered/anchored on the identifying failure marker so reclassification never loses it.
-pub(crate) fn extract_anchor_snippet(cleaned: &str, max_len: usize) -> String {
-    let t = cleaned.trim();
-    if t.len() <= max_len {
-        return t.to_owned();
+fn next_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
     }
-    // Preserve Rust panic syntax (`thread '...' panicked at ...`) even if thread name is >512B.
-    if t.starts_with("thread '")
-        && let Some(pos) = t.find(" panicked at ")
-    {
-        let prefix_budget = 64.min(max_len / 4);
-        let (head, _) = truncate_utf8(t, prefix_budget);
-        let tail_budget = max_len.saturating_sub(head.len() + 4);
-        let (tail, _) = truncate_utf8(&t[pos..], tail_budget);
-        return format!("{head}...' {tail}");
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
     }
-    if let Some(pos) = find_embedded_anchor_offset(t) {
-        let (slice, _) = truncate_utf8(&t[pos..], max_len);
-        return slice.trim().to_owned();
-    }
-    let (cut, _) = truncate_utf8(t, max_len);
-    cut.to_owned()
+    idx
 }
 
-/// Classify a cleaned line as a failure anchor, returning its anchor kind if it is a failure.
-pub(crate) fn classify_anchor(line: &str) -> Option<&'static str> {
-    let t = line.trim();
-    if t.is_empty() || is_warning_start(t) {
-        return None;
+fn match_prefix_any(t: &str, kind: &'static str, prefixes: &[&str]) -> Option<AnchorMatch> {
+    prefixes
+        .iter()
+        .find(|p| t.starts_with(**p))
+        .map(|p| AnchorMatch::single(kind, 0..p.len()))
+}
+
+fn classify_test_failure(t: &str) -> Option<AnchorMatch> {
+    const DIRECT: &[&str] = &[
+        "FAIL [",
+        "TIMEOUT [",
+        "LEAK [",
+        "FAIL ",
+        "(fail) ",
+        "FAILED ",
+        "test result: FAILED",
+    ];
+    if let Some(m) = match_prefix_any(t, "test_failure", DIRECT) {
+        return Some(m);
     }
-    if t.starts_with("error[") || t.starts_with("error:") {
-        return Some("cargo_error");
-    }
-    if t.starts_with("##[error]") || t.starts_with("::error") {
-        return Some("gha_error");
-    }
-    if is_test_failure_line(t) {
-        return Some("test_failure");
-    }
-    if t.starts_with("thread '") && t.contains(" panicked at ") {
-        return Some("rust_panic");
-    }
-    if contains_win_error_token(t)
-        || t.contains("fatal error LNK")
-        || t.contains("error LNK")
-        || t.contains("error C2")
-        || has_nonzero_os_error(t)
+    if t.starts_with("test ")
+        && let Some(start) = t.len().checked_sub(" ... FAILED".len())
+        && t.ends_with(" ... FAILED")
     {
-        return Some("win_error");
+        return Some(AnchorMatch::end_anchored(
+            "test_failure",
+            0.."test ".len(),
+            start..t.len(),
+        ));
     }
-    if t.contains("error TS") {
-        return Some("ts_error");
+    for prefix in ["test result:", "Summary [", "==="] {
+        if t.starts_with(prefix)
+            && let Some(span) = find_positive_count_span(t, "failed")
+        {
+            return Some(AnchorMatch::two_part("test_failure", 0..prefix.len(), span));
+        }
     }
-    if t.starts_with("Traceback (most recent call last):")
-        || t.starts_with("E       ")
-        || has_exception_prefix(t)
-    {
-        return Some("py_error");
-    }
-    if t.contains("Process completed with exit code ") && !t.ends_with("exit code 0.") {
-        return Some("gha_error");
-    }
-    if is_generic_failure_line(t) {
-        return Some("generic_error");
+    if let (Some(cc), Some(fl)) = (t.find("::"), t.find(" FAILED [")) {
+        return Some(AnchorMatch::two_part(
+            "test_failure",
+            cc..cc + 2,
+            fl..fl + " FAILED [".len(),
+        ));
     }
     None
 }
 
-fn is_test_failure_line(t: &str) -> bool {
-    t.starts_with("FAIL [")
-        || t.starts_with("TIMEOUT [")
-        || t.starts_with("LEAK [")
-        || t.starts_with("FAIL ")
-        || t.starts_with("(fail) ")
-        || t.starts_with("FAILED ")
-        || t.starts_with("test result: FAILED")
-        || (t.starts_with("test result:") && has_positive_count(t, "failed"))
-        || (t.starts_with("test ") && t.ends_with(" ... FAILED"))
-        || (t.contains(" FAILED [") && t.contains("::"))
-        || ((t.starts_with("Summary [") || t.starts_with("===")) && has_positive_count(t, "failed"))
+fn find_win_error_span(t: &str) -> Option<Range<usize>> {
+    const WIN_MARKERS: &[&str] = &[
+        "ERROR_SHARING_VIOLATION",
+        "ERROR_ACCESS_DENIED",
+        "STATUS_ACCESS_VIOLATION",
+        "STATUS_STACK_OVERFLOW",
+        "exit code: 0xc000",
+        "fatal error LNK",
+        "error LNK",
+        "error C2",
+    ];
+    for marker in WIN_MARKERS {
+        if let Some(pos) = t.find(marker) {
+            return Some(pos..pos + marker.len());
+        }
+    }
+    find_nonzero_os_error_span(t)
 }
 
-fn is_generic_failure_line(t: &str) -> bool {
-    t.contains("undefined reference to ")
-        || t.contains("ld: error:")
-        || t.contains("Segmentation fault")
-        || t.starts_with("fatal:")
-        || t.starts_with("Diff in ")
-        || has_signal_token(t)
-        || has_nonzero_exit_status(t)
-        || (t.starts_with("Found ") && has_positive_count(t, "error"))
+fn classify_py_error(t: &str) -> Option<AnchorMatch> {
+    if let Some(m) = match_prefix_any(
+        t,
+        "py_error",
+        &[
+            "Traceback (most recent call last):",
+            "E       ",
+            "UnhandledPromiseRejection",
+        ],
+    ) {
+        return Some(m);
+    }
+    for exc in EXCEPTIONS {
+        if t.starts_with(exc) && t[exc.len()..].starts_with(':') {
+            return Some(AnchorMatch::single("py_error", 0..exc.len() + 1));
+        }
+    }
+    None
 }
 
-fn has_signal_token(t: &str) -> bool {
-    ["SIGSEGV", "SIGABRT", "SIGBUS", "SIGKILL", "SIGILL"]
-        .iter()
-        .any(|sig| {
-            t.split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| w == *sig)
-        })
+fn classify_generic_failure(t: &str) -> Option<AnchorMatch> {
+    for marker in [
+        "undefined reference to ",
+        "ld: error:",
+        "Segmentation fault",
+    ] {
+        if let Some(pos) = t.find(marker) {
+            return Some(AnchorMatch::single(
+                "generic_error",
+                pos..pos + marker.len(),
+            ));
+        }
+    }
+    if let Some(m) = match_prefix_any(t, "generic_error", &["fatal:", "Diff in "]) {
+        return Some(m);
+    }
+    if let Some(span) = find_signal_token_span(t) {
+        return Some(AnchorMatch::single("generic_error", span));
+    }
+    if let Some(span) = find_nonzero_exit_status_span(t) {
+        return Some(AnchorMatch::single("generic_error", span));
+    }
+    if t.starts_with("Found ")
+        && let Some(span) = find_positive_count_span(t, "error")
+    {
+        return Some(AnchorMatch::two_part(
+            "generic_error",
+            0.."Found ".len(),
+            span,
+        ));
+    }
+    None
 }
 
-fn has_nonzero_exit_status(t: &str) -> bool {
+fn find_signal_token_span(t: &str) -> Option<Range<usize>> {
+    for (start, end, tok) in ascii_alnum_spans(t) {
+        if matches!(tok, "SIGSEGV" | "SIGABRT" | "SIGBUS" | "SIGKILL" | "SIGILL") {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+fn find_nonzero_exit_status_span(t: &str) -> Option<Range<usize>> {
     for prefix in ["exit status: ", "exit status ", "exit code: ", "exit code "] {
-        if let Some(pos) = t.find(prefix) {
-            let digits: String = t[pos + prefix.len()..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            if let Ok(code) = digits.parse::<u64>()
+        let mut offset = 0;
+        while let Some(rel) = t[offset..].find(prefix) {
+            let pos = offset + rel;
+            let digits_start = pos + prefix.len();
+            let digits_len = t[digits_start..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if let Ok(code) = t[digits_start..digits_start + digits_len].parse::<u64>()
                 && code != 0
             {
-                return true;
+                return Some(pos..digits_start + digits_len);
             }
+            offset = digits_start;
         }
     }
-    false
+    None
 }
 
-fn has_nonzero_os_error(t: &str) -> bool {
-    if let Some(pos) = t.find("os error ") {
-        let digits: String = t[pos + "os error ".len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if let Ok(code) = digits.parse::<u64>()
+fn find_nonzero_os_error_span(t: &str) -> Option<Range<usize>> {
+    let prefix = "os error ";
+    let mut offset = 0;
+    while let Some(rel) = t[offset..].find(prefix) {
+        let pos = offset + rel;
+        let digits_start = pos + prefix.len();
+        let digits_len = t[digits_start..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if let Ok(code) = t[digits_start..digits_start + digits_len].parse::<u64>()
             && code != 0
         {
-            return true;
+            return Some(pos..digits_start + digits_len);
+        }
+        offset = digits_start;
+    }
+    None
+}
+
+fn find_positive_count_span(line: &str, keyword: &str) -> Option<Range<usize>> {
+    let mut prev: Option<(usize, usize, &str)> = None;
+    for (start, end, tok) in ascii_alnum_spans(line) {
+        let matches_kw = tok.eq_ignore_ascii_case(keyword)
+            || (keyword == "error" && tok.eq_ignore_ascii_case("errors"));
+        if matches_kw && prev.map(|(_, _, p)| p).and_then(parse_ascii_u64) != Some(0) {
+            let span_start = prev.map_or(start, |(s, _, _)| s);
+            return Some(span_start..end);
+        }
+        prev = Some((start, end, tok));
+    }
+    None
+}
+
+fn ascii_alnum_spans(line: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    std::iter::from_fn(move || {
+        while idx < bytes.len() && !bytes[idx].is_ascii_alphanumeric() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return None;
+        }
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+            idx += 1;
+        }
+        Some((start, idx, &line[start..idx]))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_classifier_round_trips_through_overflow_snippet_extraction() {
+        let pad = "z".repeat(600);
+        let samples = vec![
+            (format!("error[E0308]: {pad} tail"), "cargo_error"),
+            (format!("error: {pad} tail"), "cargo_error"),
+            (format!("##[error]{pad} boom"), "gha_error"),
+            (format!("::error file=a.rs::{pad}"), "gha_error"),
+            (
+                format!("prefix {pad} Process completed with exit code 1."),
+                "gha_error",
+            ),
+            (format!("FAIL [ 0.1s] {pad} my_test"), "test_failure"),
+            (format!("TIMEOUT [ 1s] {pad} my_test"), "test_failure"),
+            (format!("LEAK [ 1s] {pad} my_test"), "test_failure"),
+            (format!("test my_case_{pad} ... FAILED"), "test_failure"),
+            (
+                format!("test result: {pad} 0 passed; 1 failed"),
+                "test_failure",
+            ),
+            (
+                format!("Summary [1s] {pad} 1 passed, 2 failed"),
+                "test_failure",
+            ),
+            (format!("=== {pad} 1 failed in 1s ==="), "test_failure"),
+            (
+                format!("tests/a.py::case_{pad} FAILED [100%]"),
+                "test_failure",
+            ),
+            (
+                format!("thread 'worker_{pad}' panicked at src/lib.rs:9:1: boom"),
+                "rust_panic",
+            ),
+            (format!("prefix {pad} fatal error LNK1104 bad"), "win_error"),
+            (
+                format!("prefix {pad} error LNK2019 unresolved"),
+                "win_error",
+            ),
+            (format!("prefix {pad} error C2065 undeclared"), "win_error"),
+            (format!("prefix {pad} ERROR_SHARING_VIOLATION"), "win_error"),
+            (format!("prefix {pad} os error 32"), "win_error"),
+            (format!("prefix {pad} error TS2322 bad type"), "ts_error"),
+            (format!("AssertionError: {pad} bad"), "py_error"),
+            (
+                format!("prefix {pad} undefined reference to `foo`"),
+                "generic_error",
+            ),
+            (format!("prefix {pad} ld: error: bad"), "generic_error"),
+            (
+                format!("prefix {pad} Segmentation fault (core dumped)"),
+                "generic_error",
+            ),
+            (format!("prefix {pad} SIGSEGV"), "generic_error"),
+            (format!("prefix {pad} exit status: 139"), "generic_error"),
+            (format!("Found {pad} 2 errors in src/a.ts"), "generic_error"),
+        ];
+        for (line, expected_kind) in samples {
+            let matched = classify_anchor_match(&line)
+                .unwrap_or_else(|| panic!("failed to classify {expected_kind}: {line}"));
+            assert_eq!(matched.kind, expected_kind);
+            let snippet = extract_anchor_snippet(&line, &matched, 512);
+            assert!(
+                snippet.len() <= 512,
+                "{expected_kind} snippet exceeded 512B: {}",
+                snippet.len()
+            );
+            assert_eq!(
+                classify_anchor(&snippet),
+                Some(expected_kind),
+                "reclassification lost {expected_kind}: snippet={snippet:?}"
+            );
         }
     }
-    false
-}
-
-fn has_positive_count(line: &str, keyword: &str) -> bool {
-    let mut prev: Option<&str> = None;
-    for token in line
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-    {
-        let matches_kw = token.eq_ignore_ascii_case(keyword)
-            || (keyword == "error" && token.eq_ignore_ascii_case("errors"));
-        if matches_kw && prev.and_then(parse_ascii_u64) != Some(0) {
-            return true;
-        }
-        prev = Some(token);
-    }
-    false
-}
-
-fn contains_win_error_token(line: &str) -> bool {
-    line.contains("ERROR_SHARING_VIOLATION")
-        || line.contains("ERROR_ACCESS_DENIED")
-        || line.contains("STATUS_ACCESS_VIOLATION")
-        || line.contains("STATUS_STACK_OVERFLOW")
-        || line.contains("exit code: 0xc000")
-}
-
-fn has_exception_prefix(trimmed: &str) -> bool {
-    trimmed.starts_with("UnhandledPromiseRejection")
-        || EXCEPTIONS
-            .iter()
-            .any(|e| trimmed.starts_with(e) && trimmed[e.len()..].starts_with(':'))
 }

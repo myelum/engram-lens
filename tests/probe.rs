@@ -555,6 +555,28 @@ fn http_probe_fails_closed_on_unreadable_engram_symlink_pwd_and_non_utf8_env() {
     let bad_err = String::from_utf8_lossy(&bad_env_out.stderr);
     assert!(bad_err.contains("fail-closed") && bad_err.contains("DECIDE_OFFLINE"));
 
+    // 4. Indeterminate PWD (nonexistent or relative) fails closed BEFORE URL parsing, DNS, or curl.
+    for bad_pwd in ["/nonexistent/indeterminate-path", "relative/pwd"] {
+        let indet_out = engram_lens()
+            .current_dir(&open)
+            .env("PWD", bad_pwd)
+            .env("PATH", &bin_dir)
+            .env_remove("DECIDE_OFFLINE")
+            .env_remove("ENGRAM_RERANK_OFFLINE")
+            .args(["http-probe", "not-a-valid-url"])
+            .output()
+            .unwrap();
+        assert_eq!(indet_out.status.code(), Some(2), "bad_pwd={bad_pwd}");
+        assert!(indet_out.stdout.is_empty());
+        let indet_err = String::from_utf8_lossy(&indet_out.stderr);
+        assert!(
+            indet_err.contains("fail-closed")
+                && indet_err.contains("PWD")
+                && !indet_err.contains("invalid absolute URL"),
+            "bad_pwd={bad_pwd} must fail closed before URL parsing: {indet_err}"
+        );
+    }
+
     assert!(
         !marker.exists(),
         "curl must never be invoked on fail-closed cases"

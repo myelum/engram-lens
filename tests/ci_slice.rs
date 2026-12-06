@@ -1120,3 +1120,132 @@ fn ci_slice_p0_2_p1_5_p1_6_p2_1_streaming_timeout_newlines_and_escapes() {
     assert_eq!(jq_eval(&scr, ".outcome"), "failure");
     assert!(jq_eval(&scr, ".window").contains("error: boom"));
 }
+
+#[test]
+fn ci_slice_r6_all_five_ci_slice_regression_cases() {
+    // R6 P0-1: Cargo bracketed options must reject arbitrary words inside `[...]`.
+    for bad_opts in [
+        "Finished dev profile [unoptimized disk crashed] target(s) in 1s\n",
+        "Finished dev profile [unoptimized + optimized] target(s) in 1s\n",
+        "Finished dev profile [] target(s) in 1s\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_opts.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "false", "{bad_opts:?}");
+        assert_ne!(jq_eval(&s, ".outcome"), "clean", "{bad_opts:?}");
+    }
+    // Valid Cargo bracketed option shapes still resolve clean.
+    for ok_opts in [
+        "Finished dev profile [unoptimized] target(s) in 1s\n",
+        "Finished dev profile [unoptimized + debuginfo] target(s) in 1s\n",
+        "Finished release profile [optimized] target(s) in 1s\n",
+        "Finished release profile [optimized + debuginfo] target(s) in 1s\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], ok_opts.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(jq_eval(&s, ".stage0_resolved"), "true", "{ok_opts:?}");
+        assert_eq!(jq_eval(&s, ".outcome"), "clean", "{ok_opts:?}");
+    }
+
+    // R6 P0-2: nextest `N tests run` counts executed tests ONLY (excludes skipped).
+    let nx_ok = b"Summary [1s] 1 test run: 1 passed, 1 skipped\n";
+    let out_ok = run_stdin(&["ci-slice", "--format", "ir"], nx_ok);
+    let sok = String::from_utf8(out_ok.stdout).unwrap();
+    assert_eq!(jq_eval(&sok, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&sok, ".outcome"), "clean");
+
+    let nx_bad = b"Summary [1s] 2 tests run: 1 passed, 1 skipped\n";
+    let out_bad = run_stdin(&["ci-slice", "--format", "ir"], nx_bad);
+    let sbad = String::from_utf8(out_bad.stdout).unwrap();
+    assert_eq!(jq_eval(&sbad, ".stage0_resolved"), "false");
+    assert_ne!(jq_eval(&sbad, ".outcome"), "clean");
+
+    // R6 P0-3: strict progress-line grammar rejects arbitrary suffixes on every progress prefix.
+    for bad_progress in [
+        "Starting disk crashed\nEXIT_CODE=0\n",
+        "PASS [1s] disk crashed\nEXIT_CODE=0\n",
+        "Running unittests disk crashed\nEXIT_CODE=0\n",
+        "Doc-tests foo disk crashed\nEXIT_CODE=0\n",
+        "test disk crashed ... ok\nEXIT_CODE=0\n",
+        "running disk crashed tests\nEXIT_CODE=0\n",
+        "disk crashed PASSED\nEXIT_CODE=0\n",
+        "Compiling foo v1.0.0 (disk crashed)\nEXIT_CODE=0\n",
+        "##[group]disk crashed\nEXIT_CODE=0\n",
+        "✓ disk crashed\nEXIT_CODE=0\n",
+    ] {
+        let out = run_stdin(&["ci-slice", "--format", "ir"], bad_progress.as_bytes());
+        assert!(out.status.success());
+        let s = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            jq_eval(&s, ".stage0_resolved"),
+            "false",
+            "bad progress resolved clean: {bad_progress:?}"
+        );
+        assert_ne!(
+            jq_eval(&s, ".outcome"),
+            "clean",
+            "bad progress marked clean: {bad_progress:?}"
+        );
+    }
+    // Valid nextest Starting + PASS lines still resolve clean.
+    let valid_progress = concat!(
+        "Starting 1 test across 1 binary (1 skipped)\n",
+        "PASS [   0.010s] my_crate::unit test_ok\n",
+        "Summary [   0.015s] 1 test run: 1 passed, 1 skipped\n"
+    );
+    let out_vp = run_stdin(&["ci-slice", "--format", "ir"], valid_progress.as_bytes());
+    let svp = String::from_utf8(out_vp.stdout).unwrap();
+    assert_eq!(jq_eval(&svp, ".stage0_resolved"), "true");
+    assert_eq!(jq_eval(&svp, ".outcome"), "clean");
+
+    // R6 P1-4: overflow CR segments >512B after 16 KiB preserve `fatal error LNK1104` AND `test ... FAILED`.
+    let mut overflow_lnk = vec![b'x'; 16_384];
+    overflow_lnk.extend_from_slice(b"\rprefix ");
+    overflow_lnk.extend_from_slice(&vec![b'z'; 600]);
+    overflow_lnk.extend_from_slice(b" fatal error LNK1104 bad\r");
+    overflow_lnk.extend_from_slice(&vec![b'z'; 5000]);
+    overflow_lnk.push(b'\n');
+    let out_lnk = run_stdin(&["ci-slice", "--format", "ir"], &overflow_lnk);
+    let slnk = String::from_utf8(out_lnk.stdout).unwrap();
+    assert_eq!(jq_eval(&slnk, ".outcome"), "failure");
+    assert_eq!(jq_eval(&slnk, ".anchors[0].kind"), "win_error");
+    assert!(
+        jq_eval(&slnk, ".window").contains("fatal error LNK1104 bad"),
+        "win={slnk}"
+    );
+
+    let mut overflow_test = vec![b'x'; 16_384];
+    overflow_test.extend_from_slice(b"\rtest my_case_");
+    overflow_test.extend_from_slice(&vec![b'z'; 600]);
+    overflow_test.extend_from_slice(b" ... FAILED\r");
+    overflow_test.extend_from_slice(&vec![b'z'; 5000]);
+    overflow_test.push(b'\n');
+    let out_tst = run_stdin(&["ci-slice", "--format", "ir"], &overflow_test);
+    let stst = String::from_utf8(out_tst.stdout).unwrap();
+    assert_eq!(jq_eval(&stst, ".outcome"), "failure");
+    assert_eq!(jq_eval(&stst, ".anchors[0].kind"), "test_failure");
+    assert!(
+        jq_eval(&stst, ".window").contains(" ... FAILED"),
+        "win={stst}"
+    );
+
+    // R6 P1-5: 305-line-padded E0308 rendered diagnostic ending in CRITICAL_CONTEXT sets
+    // `truncated: true` and `stage0_resolved: false`.
+    let mut padded_rendered = String::from("error[E0308]: bad\\n");
+    for _ in 0..305 {
+        padded_rendered.push_str("\\n");
+    }
+    padded_rendered.push_str("CRITICAL_CONTEXT\\n");
+    let cargo_305 = format!(
+        "{{\"reason\":\"compiler-message\",\"message\":{{\"level\":\"error\",\"message\":\"bad\",\"code\":{{\"code\":\"E0308\"}},\"spans\":[{{\"file_name\":\"src/lib.rs\",\"line_start\":10,\"is_primary\":true}}],\"rendered\":\"{padded_rendered}\"}}}}\n{{\"reason\":\"build-finished\",\"success\":false}}\n"
+    );
+    let out_305 = run_stdin(&["ci-slice", "--format", "ir"], cargo_305.as_bytes());
+    assert!(out_305.status.success());
+    let s305 = String::from_utf8(out_305.stdout).unwrap();
+    assert_eq!(jq_eval(&s305, ".outcome"), "failure");
+    assert_eq!(jq_eval(&s305, ".stats.truncated"), "true");
+    assert_eq!(jq_eval(&s305, ".stage0_resolved"), "false");
+    assert!(jq_eval(&s305, ".stats.truncation_reasons | join(\",\")").contains("window"));
+}

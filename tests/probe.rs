@@ -197,69 +197,27 @@ fn http_probe_rejects_nonpublic_or_unencrypted_targets_by_default() {
 }
 
 #[cfg(unix)]
-fn stub_backends(dns: &str) -> (tempfile::TempDir, Command) {
+#[test]
+fn http_probe_rejects_localhost_native_dns_before_invoking_curl() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    let resolver = root.path().join("getent");
     let curl = root.path().join("curl");
-    fs::write(&resolver, format!("#!/bin/sh\nprintf '%s' '{dns}'\n")).unwrap();
-    fs::write(
-        &curl,
-        r#"#!/bin/sh
-if [ "$1" = '--version' ]; then
-    printf 'curl 8.4.0 (fixture)\n'
-    exit 0
-fi
-printf '%s\n' "$@"
-while [ "$#" -gt 0 ]; do
-    if [ "$1" = '--write-out' ]; then
-        shift
-        path=${1##*'%output{'}
-        path=${path%%'}'*}
-        printf '200' > "$path"
-        exit 0
-    fi
-    shift
-done
-exit 87
-"#,
-    )
-    .unwrap();
-    for path in [resolver, curl] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let mut cmd = engram_lens();
-    cmd.env("PATH", root.path());
-    (root, cmd)
-}
+    fs::write(&curl, "#!/bin/sh\nprintf 'called' > curl-marker\nexit 0\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
 
-#[cfg(unix)]
-#[test]
-fn http_probe_pins_public_dns_answers_instead_of_resolving_again() {
-    let (_fixture, mut cmd) =
-        stub_backends("93.184.216.34 STREAM fixture\n2606:4700:4700::1111 STREAM fixture\n");
-    let (args, err) = success(
-        cmd.args(["http-probe", "https://fixture.test/"])
-            .output()
-            .unwrap(),
-    );
-    assert!(args.contains("--resolve\nfixture.test:443:93.184.216.34,[2606:4700:4700::1111]\n"));
-    assert!(args.contains("--noproxy\n*\n") && !args.contains("--location"));
-    assert!(err.contains("http_status=200"));
-}
-
-#[cfg(unix)]
-#[test]
-fn http_probe_rejects_mixed_public_and_private_dns_answers_before_curl() {
-    let (_fixture, mut cmd) =
-        stub_backends("93.184.216.34 STREAM fixture\n127.0.0.1 STREAM fixture\n");
-    let result = cmd
-        .args(["http-probe", "https://fixture.test/"])
+    let result = engram_lens()
+        .current_dir(root.path())
+        .env("PATH", root.path())
+        .args(["http-probe", "https://localhost/"])
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("not a public IP address"));
+    assert!(
+        !root.path().join("curl-marker").exists(),
+        "localhost must be rejected before invoking curl"
+    );
 }
 
 fn local_response(response: &'static str) -> (String, thread::JoinHandle<String>) {

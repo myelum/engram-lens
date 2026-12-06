@@ -44,14 +44,14 @@ fn closed_stderr_preserves_backend_status() {
 }
 
 #[test]
-fn missing_getent_exits_127_but_missing_pdf_does_not() {
+fn missing_curl_exits_127_but_missing_pdf_does_not() {
     let fixture = tempfile::tempdir().unwrap();
     let output = engram_lens(fixture.path())
-        .args(["http-probe", "https://fixture.test/"])
+        .args(["http-probe", "--loopback", "http://127.0.0.1:1/"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(127));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("getent is not on PATH"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("curl is not on PATH"));
     let missing_pdf = engram_lens(fixture.path())
         .args(["pdf-info", "missing.pdf"])
         .output()
@@ -60,12 +60,12 @@ fn missing_getent_exits_127_but_missing_pdf_does_not() {
 }
 
 #[test]
-fn a_non_ldh_hostname_never_reaches_getent() {
+fn a_non_ldh_hostname_never_reaches_curl() {
     let fixture = tempfile::tempdir().unwrap();
     stub(
         fixture.path(),
-        "getent",
-        "printf 'called' > resolver-marker\nprintf '127.0.0.1 STREAM fixture\\n'",
+        "curl",
+        "printf 'called' > curl-marker\nexit 0",
     );
     let output = engram_lens(fixture.path())
         .args(["http-probe", "https://fixture_name.test/"])
@@ -73,8 +73,8 @@ fn a_non_ldh_hostname_never_reaches_getent() {
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(
-        !fixture.path().join("resolver-marker").exists(),
-        "invalid input reached the resolver"
+        !fixture.path().join("curl-marker").exists(),
+        "invalid input reached curl"
     );
 }
 

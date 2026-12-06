@@ -297,29 +297,29 @@ fn sigterm_terminates_engram_lens_while_blocked_emitting_stdout() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sigint_during_http_dns_resolution_exits_130() {
+fn sigint_during_http_curl_version_check_exits_130() {
     use rustix::process::{Pid, Signal, kill_process};
 
     let dir = tempfile::tempdir().unwrap();
-    stub(dir.path(), "getent", "printf 'ready' > ready\nsleep 5");
+    stub(dir.path(), "curl", "printf 'ready' > ready\nsleep 5");
     let child = engram_lens()
         .env("PATH", path_with_sys(dir.path()))
         .current_dir(dir.path())
-        .args(["http-probe", "https://fixture.test/"])
+        .args(["http-probe", "--loopback", "http://127.0.0.1:1/"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while !dir.path().join("ready").is_file() {
-        assert!(Instant::now() < deadline, "stub getent did not start");
+        assert!(Instant::now() < deadline, "stub curl did not start");
         thread::sleep(Duration::from_millis(10));
     }
     kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(130));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("getent cancelled"),
+        String::from_utf8_lossy(&output.stderr).contains("curl cancelled"),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );

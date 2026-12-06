@@ -8,12 +8,12 @@ engram-lens is a Rust CLI for inspecting a workspace and running selected Cargo 
 | --- | --- | --- |
 | `grep -n …`, `rg … \| head`, `grep -l/-c/-q …` | `engram-lens search [--mode matches\|files\|count\|exists] PATTERN [PATH…]` | `rg` |
 | `cat`, `nl`, or `sed -n` for file excerpts | `engram-lens read --range 2:8 --range 30:45 src/main.rs src/cli.rs` | engram-lens |
-| `find` for filenames | `engram-lens files --glob '*.rs' src` | `fd` |
+| `find` for filenames | `engram-lens files --glob '*.rs' src` | `fd` (falls back to `fdfind`) |
 | Recursive `ls` or a directory tree | `engram-lens tree src` | `eza`, two levels |
 | `du` for a directory overview | `engram-lens disk .` | `dust`, two levels and up to 30 entries |
 | `find … \| wc -l` for source counts | `engram-lens loc src` | `tokei`, totals by language |
-| Regex for language-level structure | `engram-lens ast --lang rust 'fn $NAME($$$ARGS) { $$$BODY }' src` | `ast-grep` |
-| `jq` or Python for a JSON projection | `engram-lens json '.summary' report.json` | `jaq` |
+| Regex for language-level structure | `engram-lens ast --lang rust 'fn $NAME($$$ARGS) { $$$BODY }' src` | `ast-grep` (falls back to `sg`) |
+| `jq` or Python for a JSON projection | `engram-lens json '.summary' report.json` | `jaq` (falls back to `jq`) |
 | `diff` for a code comparison | `engram-lens diff old.rs new.rs` | `difft`, inline structural diff |
 | `sed`/Python for a proposed substitution | `engram-lens replace-preview -F before after file.txt` | `sd --preview`, never writes |
 | Git status, diffstat or worktree inventory | `engram-lens git-state --path . --mode status` | `git`; modes `status`, `diff`, `staged`, `worktrees` |
@@ -21,8 +21,11 @@ engram-lens is a Rust CLI for inspecting a workspace and running selected Cargo 
 | Page count and PDF metadata | `engram-lens pdf-info report.pdf` | Poppler `pdfinfo` |
 | Text from selected PDF pages | `engram-lens pdf-text --from 2 --to 4 report.pdf` | Poppler `pdftotext`, labeled pages, no OCR |
 | One bounded HTTP request | `engram-lens http-probe --head https://example.com/` | `curl` 8.4+; public HTTPS and explicit literal loopback |
+| Verify installed backends & OS support | `engram-lens doctor [--json]` | engram-lens |
 
 ```sh
+engram-lens doctor
+engram-lens doctor --json
 engram-lens --max-lines 20 search --glob '*.rs' 'fn main' src
 engram-lens search --mode exists --fixed 'needle' src
 engram-lens search --stdin --fixed -- '--flag' < log.txt
@@ -44,19 +47,30 @@ engram-lens http-probe --loopback http://127.0.0.1:8080/health
 ## PDF and HTTP
 
 - PDF operations use regular local files, with no upload or OCR. `pdf-info` may show metadata from the file. `pdf-text` defaults to three pages from `--from`, accepts an inclusive `--to` (maximum 50 pages), and adds `== page N ==` labels inside the output cap by splitting Poppler's `-layout` output on `\x0c` form feeds (a PDF whose custom font map emits literal U+000C in text would also split a label). Poppler exit codes pass through unchanged.
-- `http-probe` makes a single explicit GET or HEAD. It does not follow redirects, use proxies, accept credentials in URL userinfo, print response headers, or disable TLS verification. It requires public HTTPS by default; DNS hostnames must use valid ASCII DNS labels after IDNA conversion, without a trailing dot. `getent` resolves the valid name, mixed public/private answers are rejected, and approved IPs are pinned in curl. `--loopback` allows HTTP or HTTPS only for a literal loopback IP. Do not pass credential-bearing URLs.
+- `http-probe` makes a single explicit GET or HEAD. It does not follow redirects, use proxies, accept credentials in URL userinfo, print response headers, or disable TLS verification. It requires public HTTPS by default; DNS hostnames must use valid ASCII DNS labels after IDNA conversion, without a trailing dot. Rust's native resolver (`ToSocketAddrs`) resolves the valid name cross-platform, mixed public/private answers are rejected, and approved IPs are pinned in curl. `--loopback` allows HTTP or HTTPS only for a literal loopback IP. Do not pass credential-bearing URLs.
 - GET sends the bounded body to stdout; HEAD emits no body or headers. `engram-lens: http_status=…` on stderr is distinct from the curl exit code: a completed 404 can exit `0`; a TLS failure can exit `60` with `http_status=none`. GET also limits the transfer to `max(64 KiB, --max-bytes)`; curl can exit `63` on a response exceeding that limit. The wrapper does not implement retries or reuse connections.
 
-## Build and use
+## Build and work-laptop setup
 
-Each subcommand requires only its own backend. `read` needs no external executable. On Linux, with the backends above available on `PATH`:
+Each subcommand requires only its own backend (`read` and `doctor` need no external executable). Compatible fallbacks are resolved automatically on `PATH`: `fd` -> `fdfind` (Debian/Ubuntu), `jaq` -> `jq`, and `ast-grep` -> `sg` (verified via `--version` so Linux's `shadow` `sg` is never misidentified).
+
+Build and install on a fresh machine (Linux, macOS, or Windows):
 
 ```sh
 cargo build --release --locked
-./target/release/engram-lens --help
-cargo fmt --all --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cp target/release/engram-lens ~/.local/bin/engram-lens  # or any directory on PATH
+engram-lens doctor
 ```
 
-Use `engram-lens` from any harness that has the binary on `PATH`. On the homelab host, wrap Cargo recipes with `cargo-slot`, for example `cargo-slot engram-lens run-check test --path .`. Keep native patch/edit tools for applying changes, and use the underlying command when its complete output or options matter.
+Run `engram-lens doctor` (or `engram-lens doctor --json` for automation) to inspect available backends, resolved paths, OS capabilities, and install hints for any missing tools. Inspection subcommands and `http-probe` work cross-platform; `run-check` is currently Linux-only.
+
+Quality gate:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo nextest run --locked
+cargo deny --locked check
+```
+
+Use `engram-lens` from any harness that has the binary on `PATH`. Keep native patch/edit tools for applying changes, and use the underlying command when its complete output or options matter.

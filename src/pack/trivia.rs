@@ -1,6 +1,7 @@
 //! Shared leading trivia (doc comments, SAFETY comments, attributes/decorators) for AST folding.
 
-use super::fold::{collapse_signature, has_blank_line_between, node_slice};
+use super::fold::{has_blank_line_between, node_slice};
+use super::sig::{SigStyle, collapse_signature_for, rust_char_literal_end};
 use std::fmt::Write as _;
 use tree_sitter::Node;
 
@@ -14,6 +15,7 @@ pub(crate) struct Trivia {
     pub safety_lines: Vec<String>,
     pub tags: Vec<String>,
     pub has_cfg_test: bool,
+    in_safety_block: bool,
 }
 
 impl Trivia {
@@ -32,9 +34,11 @@ impl Trivia {
         if self
             .last_end_byte
             .is_some_and(|prev| has_blank_line_between(src, prev, node.start_byte()))
-            && self.tags.is_empty()
         {
-            self.reset();
+            self.in_safety_block = false;
+            if self.tags.is_empty() {
+                self.reset();
+            }
         }
     }
 
@@ -45,28 +49,37 @@ impl Trivia {
             self.reset();
             return;
         }
+        let is_plain_line =
+            (text.starts_with("//") && !text.starts_with("///")) || text.starts_with('#');
         if is_safety_comment(text) {
             self.record_start(node);
             for line in text.lines() {
                 let t = line.trim();
-                if is_safety_comment(t) {
+                if !t.is_empty() {
                     self.safety_lines.push(t.to_owned());
                 }
             }
-        } else if (accept_triple_slash && text.starts_with("///")) || text.starts_with("/**") {
-            self.record_start(node);
-            if self.doc_first.is_none() {
-                self.doc_first = first_doc_line(text);
+            self.in_safety_block = is_plain_line;
+        } else if self.in_safety_block && is_plain_line {
+            self.safety_lines.push(text.to_owned());
+        } else {
+            self.in_safety_block = false;
+            if (accept_triple_slash && text.starts_with("///")) || text.starts_with("/**") {
+                self.record_start(node);
+                if self.doc_first.is_none() {
+                    self.doc_first = first_doc_line(text);
+                }
             }
         }
         self.last_end_byte = Some(node.end_byte());
     }
 
-    pub(crate) fn push_tag(&mut self, node: Node<'_>, src: &str, check_cfg_test: bool) {
+    pub(crate) fn push_tag(&mut self, node: Node<'_>, src: &str, style: SigStyle) {
         self.detach_if_blank(node, src);
+        self.in_safety_block = false;
         self.record_start(node);
-        let tag = collapse_signature(node_slice(node, src));
-        if check_cfg_test && tag.contains("cfg(test)") {
+        let tag = collapse_signature_for(node_slice(node, src), style);
+        if style == SigStyle::Rust && is_cfg_test_attr(&tag) {
             self.has_cfg_test = true;
         }
         self.tags.push(tag);
@@ -100,6 +113,83 @@ impl Trivia {
     }
 }
 
+/// Returns true iff a Rust attribute restricts compilation to `cfg(test)` (including `cfg(all(test, ...))`).
+pub(crate) fn is_cfg_test_attr(tag: &str) -> bool {
+    let Some(rest) = tag.trim().strip_prefix('#') else {
+        return false;
+    };
+    let Some(inner) = rest
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some(after_cfg) = inner.trim().strip_prefix("cfg") else {
+        return false;
+    };
+    let after_cfg = after_cfg.trim();
+    let Some(args) = after_cfg
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_expr_requires_test(args)
+}
+
+fn cfg_expr_requires_test(expr: &str) -> bool {
+    let t = expr.trim();
+    if t == "test" {
+        return true;
+    }
+    let Some(after_all) = t.strip_prefix("all") else {
+        return false;
+    };
+    let Some(inner) = after_all
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    split_top_level_commas(inner)
+        .into_iter()
+        .any(cfg_expr_requires_test)
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 /// Case-insensitive ASCII check for `SAFETY:` markers in comments.
 pub(crate) fn is_safety_comment(text: &str) -> bool {
     const NEEDLE: &[u8] = b"safety:";
@@ -108,19 +198,94 @@ pub(crate) fn is_safety_comment(text: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(NEEDLE))
 }
 
-/// Extract any `SAFETY:` comment lines embedded inside a folded function body.
-pub(crate) fn extract_body_safety_comments(body: &str) -> Vec<String> {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| {
-            (line.starts_with("//")
-                || line.starts_with("/*")
-                || line.starts_with('*')
-                || line.starts_with('#'))
-                && is_safety_comment(line)
-        })
-        .map(ToOwned::to_owned)
-        .collect()
+/// Extract standalone, multiline, and trailing `SAFETY:` comments inside a folded body.
+pub(crate) fn extract_body_safety_comments(body: &str, style: SigStyle) -> Vec<String> {
+    let hash_comments = style == SigStyle::Python;
+    let mut out = Vec::new();
+    let mut in_line_safety = false;
+    let mut in_block_safety = false;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if in_block_safety {
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            if trimmed.contains("*/") {
+                in_block_safety = false;
+            }
+            continue;
+        }
+        let Some(pos) = find_comment_start(trimmed, hash_comments, style == SigStyle::Rust) else {
+            in_line_safety = false;
+            continue;
+        };
+        let comment = trimmed[pos..].trim();
+        let is_standalone = pos == 0;
+        if comment.starts_with("/*") && !hash_comments {
+            in_line_safety = false;
+            if is_safety_comment(comment) {
+                out.push(comment.to_owned());
+                if !comment.contains("*/") {
+                    in_block_safety = true;
+                }
+            }
+            continue;
+        }
+        let is_plain_line = (comment.starts_with("//") && !comment.starts_with("///"))
+            || (hash_comments && comment.starts_with('#'));
+        if is_safety_comment(comment) {
+            out.push(comment.to_owned());
+            in_line_safety = is_standalone && is_plain_line;
+        } else if in_line_safety && is_standalone && is_plain_line {
+            out.push(comment.to_owned());
+        } else {
+            in_line_safety = false;
+        }
+    }
+    out
+}
+
+fn find_comment_start(line: &str, hash_comments: bool, is_rust: bool) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || (!is_rust && b == b'\'') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if is_rust
+            && b == b'\''
+            && let Some(end) = rust_char_literal_end(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if hash_comments {
+            if b == b'#' {
+                return Some(i);
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'/' | b'*') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Extract the first meaningful summary line from a `///` or `/** ... */` doc comment.
@@ -151,13 +316,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safety_and_doc_helpers_work_on_utf8() {
+    fn safety_doc_and_cfg_test_helpers_work() {
         assert!(is_safety_comment("// SAFETY: valid pointer 🚀"));
         assert!(is_safety_comment("# safety: GIL held"));
         assert!(!is_safety_comment("// regular comment"));
         assert_eq!(
             first_doc_line("/**\n * Fetches user profile.\n * Extra.\n */").as_deref(),
             Some("/** Fetches user profile. */")
+        );
+        assert!(is_cfg_test_attr("#[cfg(test)]"));
+        assert!(is_cfg_test_attr("#[cfg(all(test, unix))]"));
+        assert!(is_cfg_test_attr(
+            "#[cfg(all(feature = \"a\", all(unix, test)))]"
+        ));
+        assert!(!is_cfg_test_attr("#[cfg(not(test))]"));
+        assert!(!is_cfg_test_attr("#[cfg(any(test, unix))]"));
+        assert!(!is_cfg_test_attr("#[cfg(test_utils)]"));
+
+        let extracted = extract_body_safety_comments(
+            "    let fake = \"// SAFETY: not a comment\";\n    // SAFETY: line 1\n    // line 2\n    *p = 1; // SAFETY: trailing\n",
+            SigStyle::Rust,
+        );
+        assert_eq!(
+            extracted,
+            vec!["// SAFETY: line 1", "// line 2", "// SAFETY: trailing"]
         );
     }
 }

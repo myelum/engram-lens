@@ -1,13 +1,41 @@
-//! Deterministic tree-sitter AST folding dispatcher and shared text helpers.
+//! Deterministic tree-sitter AST folding dispatcher and shared tree helpers.
 
+pub(crate) use super::sig::{
+    SigStyle, byte_slice, clip_utf8, collapse_signature_for, format_full_block,
+    format_indented_full_block,
+};
 pub(crate) use super::trivia::{Trivia, extract_body_safety_comments};
 use super::{fold_js, fold_py, fold_rust};
-use std::{collections::BTreeSet, fmt::Write as _, io, path::Path, time::Instant};
-use tree_sitter::{Language, Node, Parser};
+use std::{
+    collections::BTreeSet, fmt::Write as _, io, ops::ControlFlow, path::Path, time::Instant,
+};
+use tree_sitter::{Language, Node, ParseOptions, ParseState, Parser, Point, Tree};
 
 const MAX_FALLBACK_LINES: usize = 24;
 const MAX_FALLBACK_LINE_BYTES: usize = 160;
 const MAX_AST_DEPTH: usize = 128;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PackedBlock {
+    pub text: String,
+    pub is_target: bool,
+}
+
+impl PackedBlock {
+    pub(crate) fn target(text: String) -> Self {
+        Self {
+            text,
+            is_target: true,
+        }
+    }
+
+    pub(crate) fn folded(text: String) -> Self {
+        Self {
+            text,
+            is_target: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lang {
@@ -77,7 +105,7 @@ pub(crate) struct FoldCtx<'a> {
 
 pub(crate) struct FoldedFile {
     pub language: Lang,
-    pub blocks: Vec<String>,
+    pub blocks: Vec<PackedBlock>,
     pub found_symbols: BTreeSet<String>,
 }
 
@@ -92,11 +120,15 @@ pub(crate) fn pack_file(
     check_deadline(deadline)?;
     let language = Lang::from_path(path);
     if matches!(mode, FileMode::FullFile) {
-        let total_lines = source.lines().count().max(1);
-        let block = format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'));
+        let block = if source.is_empty() {
+            format!("// {display_path} (empty)")
+        } else {
+            let total_lines = source.lines().count().max(1);
+            format_full_block(display_path, 1, total_lines, source.trim_end_matches('\n'))
+        };
         return Ok(FoldedFile {
             language,
-            blocks: vec![block],
+            blocks: vec![PackedBlock::target(block)],
             found_symbols: BTreeSet::new(),
         });
     }
@@ -109,19 +141,10 @@ pub(crate) fn pack_file(
                 format!("{display_path}: unsupported language for symbol target extraction"),
             ));
         }
-        return Ok(fallback_fold(display_path, source));
+        return Ok(fallback_fold(display_path, language, source));
     };
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&ts_lang)
-        .map_err(|e| io::Error::other(format!("tree-sitter language error: {e}")))?;
-    let tree = parser.parse(source, None).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{display_path}: failed to parse source"),
-        )
-    })?;
+    let tree = parse_with_deadline(display_path, source, &ts_lang, deadline)?;
     check_deadline(deadline)?;
 
     let ctx = FoldCtx {
@@ -142,12 +165,46 @@ pub(crate) fn pack_file(
     }
 
     if blocks.is_empty() && !source.trim().is_empty() {
-        return Ok(fallback_fold(display_path, source));
+        return Ok(fallback_fold(display_path, language, source));
     }
     Ok(FoldedFile {
         language,
         blocks,
         found_symbols,
+    })
+}
+
+fn parse_with_deadline(
+    display_path: &str,
+    source: &str,
+    ts_lang: &Language,
+    deadline: Instant,
+) -> io::Result<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(ts_lang)
+        .map_err(|e| io::Error::other(format!("tree-sitter language error: {e}")))?;
+    let src_bytes = source.as_bytes();
+    let mut timed_out = false;
+    let mut progress = |_state: &ParseState| {
+        if Instant::now() >= deadline {
+            timed_out = true;
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let opts = ParseOptions::new().progress_callback(&mut progress);
+    let mut read_cb = |byte: usize, _pos: Point| src_bytes.get(byte..).unwrap_or(&[]);
+    let tree = parser.parse_with_options(&mut read_cb, None, Some(opts));
+    if timed_out {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "pack timed out"));
+    }
+    tree.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{display_path}: failed to parse source"),
+        )
     })
 }
 
@@ -166,16 +223,6 @@ pub(crate) fn node_slice<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     byte_slice(src, node.start_byte(), node.end_byte())
 }
 
-pub(crate) fn byte_slice(src: &str, start: usize, end: usize) -> &str {
-    let s = start.min(src.len());
-    let e = end.min(src.len());
-    if s <= e && src.is_char_boundary(s) && src.is_char_boundary(e) {
-        &src[s..e]
-    } else {
-        ""
-    }
-}
-
 pub(crate) fn line_count(node: Node<'_>) -> usize {
     node.end_position()
         .row
@@ -191,16 +238,16 @@ pub(crate) fn has_blank_line_between(src: &str, prev_end: usize, next_start: usi
         >= 2
 }
 
-pub(crate) fn format_full_block(
-    display_path: &str,
-    start_line: usize,
-    end_line: usize,
-    text: &str,
-) -> String {
-    format!("// {display_path}:{start_line}-{end_line}\n{text}")
+pub(crate) fn join_enclosing(parent: Option<&str>, child: Option<&str>) -> Option<String> {
+    match (parent, child) {
+        (Some(p), Some(c)) if !p.is_empty() && !c.is_empty() => Some(format!("{p}::{c}")),
+        (_, Some(c)) if !c.is_empty() => Some(c.to_owned()),
+        (Some(p), _) if !p.is_empty() => Some(p.to_owned()),
+        _ => None,
+    }
 }
 
-/// Match requested target symbols by bare name or `Parent::name`, recording matched keys.
+/// Match requested target symbols by bare name or qualified `Parent::name`, recording matched keys.
 pub(crate) fn match_target_symbol(
     mode: FileMode<'_>,
     name: &str,
@@ -217,6 +264,15 @@ pub(crate) fn match_target_symbol(
             found.insert(qualified);
             matched = true;
         }
+        if let Some(short_parent) = parent.rsplit("::").next()
+            && short_parent != parent
+        {
+            let short_qual = format!("{short_parent}::{name}");
+            if wanted.contains(&short_qual) {
+                found.insert(short_qual);
+                matched = true;
+            }
+        }
     }
     if wanted.contains(name) {
         found.insert(name.to_owned());
@@ -225,71 +281,16 @@ pub(crate) fn match_target_symbol(
     matched
 }
 
-/// Collapse multi-line signature whitespace into a clean single line while preserving quoted strings.
-pub(crate) fn collapse_signature(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut pending_space = false;
-
-    for ch in raw.chars() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if ch == ')' {
-            if pending_space && out.ends_with(',') {
-                out.pop();
-            }
-            pending_space = false;
-            out.push(ch);
-            continue;
-        }
-        if matches!(ch, ',' | ';' | ':') && out.ends_with(' ') {
-            out.pop();
-        }
-        if pending_space {
-            if !out.ends_with('(') && !out.ends_with('[') && !matches!(ch, ',' | ';') {
-                out.push(' ');
-            }
-            pending_space = false;
-        }
-        if ch == '"' {
-            in_string = true;
-        }
-        out.push(ch);
-    }
-    out.trim().to_owned()
-}
-
-/// Clip `text` safely on a UTF-8 char boundary to at most `max_bytes`.
-pub(crate) fn clip_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn fallback_fold(display_path: &str, source: &str) -> FoldedFile {
+fn fallback_fold(display_path: &str, language: Lang, source: &str) -> FoldedFile {
     let all_lines: Vec<&str> = source.lines().collect();
     let total = all_lines.len();
+    if total == 0 {
+        return FoldedFile {
+            language,
+            blocks: Vec::new(),
+            found_symbols: BTreeSet::new(),
+        };
+    }
     let kept: Vec<&str> = all_lines
         .iter()
         .take(MAX_FALLBACK_LINES)
@@ -301,8 +302,8 @@ fn fallback_fold(display_path: &str, source: &str) -> FoldedFile {
         let _ = write!(block, "\n// /* ... {} more lines */", total - shown);
     }
     FoldedFile {
-        language: Lang::Unsupported,
-        blocks: vec![block],
+        language,
+        blocks: vec![PackedBlock::folded(block)],
         found_symbols: BTreeSet::new(),
     }
 }
@@ -310,14 +311,19 @@ fn fallback_fold(display_path: &str, source: &str) -> FoldedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn collapse_signature_preserves_strings_tuples_and_cleans_parens() {
-        let raw = "pub unsafe extern \"C\" fn abi_transfer(\n    ptr: *const u8,\n    len: usize,\n) -> (i32,)\n";
-        assert_eq!(
-            collapse_signature(raw),
-            "pub unsafe extern \"C\" fn abi_transfer(ptr: *const u8, len: usize) -> (i32,)"
-        );
-        assert_eq!(clip_utf8("ab🚀cd", 4), "ab");
+    fn parse_with_deadline_cancels_via_progress_callback() {
+        let mut big = String::new();
+        for i in 0..300 {
+            let _ = writeln!(big, "pub fn f_{i}(x: i32) -> i32 {{ x + {i} }}");
+        }
+        let lang: Language = tree_sitter_rust::LANGUAGE.into();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let err = parse_with_deadline("big.rs", &big, &lang, expired).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -9,6 +9,7 @@ mod fold;
 mod fold_js;
 mod fold_py;
 mod fold_rust;
+mod sig;
 mod trivia;
 
 pub(crate) use args::PackArgs;
@@ -71,36 +72,56 @@ pub(crate) fn run(args: &PackArgs, deadline: Instant) -> io::Result<String> {
     let mut target_sections = Vec::with_capacity(target_plans.len());
     for plan in target_plans {
         let source = read_source(&plan.canon, deadline)?;
-        raw_bytes += source.len();
-        let mode = if plan.whole_file {
-            FileMode::FullFile
-        } else {
-            FileMode::TargetSymbols(&plan.symbols)
-        };
-        let folded = pack_file(&plan.display, &plan.canon, &source, mode, deadline)?;
-        if !plan.whole_file {
+        raw_bytes = raw_bytes.saturating_add(source.len());
+        let emitted = if !plan.symbols.is_empty() {
+            let checked = pack_file(
+                &plan.display,
+                &plan.canon,
+                &source,
+                FileMode::TargetSymbols(&plan.symbols),
+                deadline,
+            )?;
             for wanted in &plan.symbols {
-                if !folded.found_symbols.contains(wanted) {
+                if !checked.found_symbols.contains(wanted) {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("symbol '{wanted}' not found in {}", plan.display),
                     ));
                 }
             }
-        }
+            if plan.whole_file {
+                pack_file(
+                    &plan.display,
+                    &plan.canon,
+                    &source,
+                    FileMode::FullFile,
+                    deadline,
+                )?
+            } else {
+                checked
+            }
+        } else {
+            pack_file(
+                &plan.display,
+                &plan.canon,
+                &source,
+                FileMode::FullFile,
+                deadline,
+            )?
+        };
         target_sections.push(PackedSection {
             display: plan.display,
-            language: folded.language.as_str(),
+            language: emitted.language.as_str(),
             symbols: plan.symbols.into_iter().collect(),
             raw_bytes: source.len(),
-            blocks: folded.blocks,
+            blocks: emitted.blocks,
         });
     }
 
     let mut caller_sections = Vec::with_capacity(caller_plans.len());
     for plan in caller_plans {
         let source = read_source(&plan.canon, deadline)?;
-        raw_bytes += source.len();
+        raw_bytes = raw_bytes.saturating_add(source.len());
         let folded = pack_file(
             &plan.display,
             &plan.canon,
@@ -139,11 +160,20 @@ fn build_plans(
     let mut targets: Vec<TargetPlan> = Vec::new();
     for spec in &args.targets {
         check_deadline(deadline)?;
-        let (canon, display) = resolve_path(&spec.path, explicit_root, cwd)?;
+        let (canon, display, symbol) = if spec.symbol.is_some()
+            && let Ok((raw_canon, raw_display)) =
+                resolve_path(Path::new(&spec.raw), explicit_root, cwd)
+            && raw_canon.is_file()
+        {
+            (raw_canon, raw_display, None)
+        } else {
+            let (c, d) = resolve_path(&spec.path, explicit_root, cwd)?;
+            (c, d, spec.symbol.as_deref())
+        };
         if let Some(existing) = targets.iter_mut().find(|t| t.canon == canon) {
-            match &spec.symbol {
+            match symbol {
                 Some(sym) => {
-                    existing.symbols.insert(sym.clone());
+                    existing.symbols.insert(sym.to_owned());
                 }
                 None => {
                     existing.whole_file = true;
@@ -151,9 +181,9 @@ fn build_plans(
             }
         } else {
             let mut symbols = BTreeSet::new();
-            let whole_file = match &spec.symbol {
+            let whole_file = match symbol {
                 Some(sym) => {
-                    symbols.insert(sym.clone());
+                    symbols.insert(sym.to_owned());
                     false
                 }
                 None => true,
@@ -184,34 +214,27 @@ fn resolve_path(
     explicit_root: Option<&Path>,
     cwd: &Path,
 ) -> io::Result<(PathBuf, String)> {
+    let root = explicit_root.unwrap_or(cwd);
     let candidate = if raw.is_absolute() {
         raw.to_path_buf()
-    } else if let Some(root) = explicit_root {
-        root.join(raw)
     } else {
-        cwd.join(raw)
+        root.join(raw)
     };
     let canon = candidate
         .canonicalize()
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", raw.display())))?;
-    if let Some(root) = explicit_root {
-        if !canon.starts_with(root) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{}: path resolves outside --root", raw.display()),
-            ));
-        }
-    } else if !raw.is_absolute() && !canon.starts_with(cwd) {
+    if !canon.starts_with(root) {
+        let scope = if explicit_root.is_some() {
+            "--root"
+        } else {
+            "working directory"
+        };
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "{}: relative path resolves outside working directory",
-                raw.display()
-            ),
+            format!("{}: path resolves outside {scope}", raw.display()),
         ));
     }
-    let display_base = explicit_root.unwrap_or(cwd);
-    let display = canon.strip_prefix(display_base).map_or_else(
+    let display = canon.strip_prefix(root).map_or_else(
         |_| canon.to_string_lossy().replace('\\', "/"),
         |rel| rel.to_string_lossy().replace('\\', "/"),
     );

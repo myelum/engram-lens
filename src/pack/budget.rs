@@ -1,6 +1,6 @@
 //! Deterministic token budget enforcement and text/JSON rendering for `engram-lens pack`.
 
-use super::fold::clip_utf8;
+use super::fold::{PackedBlock, clip_utf8};
 use crate::doctor::json_str;
 use std::fmt::Write as _;
 
@@ -11,7 +11,7 @@ pub(crate) struct PackedSection {
     pub language: &'static str,
     pub symbols: Vec<String>,
     pub raw_bytes: usize,
-    pub blocks: Vec<String>,
+    pub blocks: Vec<PackedBlock>,
 }
 
 struct EmittedSection {
@@ -59,114 +59,27 @@ pub(crate) fn assemble_within_budget(
         };
     }
 
-    let max_footer = format_footer(callers.len().max(1), budget_tokens, true);
-    let content_cap = budget_bytes.saturating_sub(max_footer.len() + 2);
+    let caller_footer = format_footer(callers.len().max(1), budget_tokens, true);
+    let target_footer = format_footer(0, budget_tokens, false);
+    let max_footer_len = caller_footer.len().max(target_footer.len());
+    let content_cap = budget_bytes.saturating_sub(max_footer_len.saturating_add(2));
+
     let mut text = String::with_capacity(budget_bytes.min(full_text.len()));
-    let mut target_overflow = false;
-
-    let mut emitted_targets = Vec::with_capacity(targets.len());
-    for section in targets {
-        let joined = section.blocks.join("\n\n");
-        let sep = if text.is_empty() { "" } else { "\n\n" };
-        if !target_overflow && text.len() + sep.len() + joined.len() <= content_cap {
-            text.push_str(sep);
-            text.push_str(&joined);
-            emitted_targets.push(EmittedSection {
-                display: section.display,
-                language: section.language,
-                symbols: section.symbols,
-                raw_bytes: section.raw_bytes,
-                content: joined,
-                truncated: false,
-            });
-        } else if !target_overflow {
-            target_overflow = true;
-            let avail = content_cap.saturating_sub(text.len() + sep.len());
-            let clipped = clip_utf8(&joined, avail).trim_end().to_owned();
-            if !clipped.is_empty() {
-                text.push_str(sep);
-                text.push_str(&clipped);
-            }
-            emitted_targets.push(EmittedSection {
-                display: section.display,
-                language: section.language,
-                symbols: section.symbols,
-                raw_bytes: section.raw_bytes,
-                content: clipped,
-                truncated: true,
-            });
-        } else {
-            emitted_targets.push(EmittedSection {
-                display: section.display,
-                language: section.language,
-                symbols: section.symbols,
-                raw_bytes: section.raw_bytes,
-                content: String::new(),
-                truncated: true,
-            });
-        }
-    }
-
-    let mut emitted_callers = Vec::with_capacity(callers.len());
-    let mut truncated_callers = 0usize;
-    let mut caller_overflow = target_overflow;
-    for section in callers {
-        if caller_overflow {
-            truncated_callers += 1;
-            emitted_callers.push(EmittedSection {
-                display: section.display,
-                language: section.language,
-                symbols: Vec::new(),
-                raw_bytes: section.raw_bytes,
-                content: String::new(),
-                truncated: true,
-            });
-            continue;
-        }
-        let mut kept = String::new();
-        let mut section_truncated = false;
-        for block in &section.blocks {
-            let outer_sep = if kept.is_empty() && !text.is_empty() {
-                "\n\n"
-            } else {
-                ""
-            };
-            let inner_sep = if kept.is_empty() { "" } else { "\n\n" };
-            let next_len =
-                text.len() + outer_sep.len() + kept.len() + inner_sep.len() + block.len();
-            if next_len <= content_cap {
-                kept.push_str(inner_sep);
-                kept.push_str(block);
-            } else {
-                section_truncated = true;
-                caller_overflow = true;
-                break;
-            }
-        }
-        if !kept.is_empty() {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(&kept);
-        }
-        if section_truncated {
-            truncated_callers += 1;
-        }
-        emitted_callers.push(EmittedSection {
-            display: section.display,
-            language: section.language,
-            symbols: Vec::new(),
-            raw_bytes: section.raw_bytes,
-            content: kept,
-            truncated: section_truncated,
-        });
-    }
+    let (emitted_targets, target_overflow) = pack_targets(targets, content_cap, &mut text);
+    let (emitted_callers, truncated_callers) =
+        pack_callers(callers, content_cap, target_overflow, &mut text);
 
     let footer = format_footer(truncated_callers, budget_tokens, truncated_callers > 0);
-    if !text.is_empty() && text.len() + 2 + footer.len() <= budget_bytes {
+    if !text.is_empty() && text.len().saturating_add(2).saturating_add(footer.len()) <= budget_bytes
+    {
         text.push_str("\n\n");
         text.push_str(&footer);
-    } else if text.len() + footer.len() <= budget_bytes {
+    } else if text.is_empty() && footer.len() <= budget_bytes {
+        text.push_str(&footer);
+    } else if !text.is_empty()
+        && text.len().saturating_add(1).saturating_add(footer.len()) <= budget_bytes
+    {
+        text.push('\n');
         text.push_str(&footer);
     } else {
         text = clip_utf8(&footer, budget_bytes).to_owned();
@@ -188,11 +101,180 @@ pub(crate) fn assemble_within_budget(
     }
 }
 
+/// Prioritize targeted symbol blocks (`is_target == true`) ahead of folded siblings so late
+/// targeted symbols are never evicted by earlier folded siblings under a tight budget.
+fn pack_targets(
+    targets: Vec<PackedSection>,
+    content_cap: usize,
+    text: &mut String,
+) -> (Vec<EmittedSection>, bool) {
+    let mut kept_slots: Vec<Vec<Option<String>>> =
+        targets.iter().map(|s| vec![None; s.blocks.len()]).collect();
+    let mut section_clipped = vec![false; targets.len()];
+    let mut used_bytes = 0usize;
+    let mut target_overflow = false;
+
+    // Phase 1: allocate all explicit target blocks first.
+    'phase1: for (s_idx, section) in targets.iter().enumerate() {
+        for (b_idx, block) in section.blocks.iter().enumerate() {
+            if !block.is_target {
+                continue;
+            }
+            let sep_len = if used_bytes == 0 { 0 } else { 2 };
+            let next_len = used_bytes
+                .saturating_add(sep_len)
+                .saturating_add(block.text.len());
+            if next_len <= content_cap {
+                kept_slots[s_idx][b_idx] = Some(block.text.clone());
+                used_bytes = next_len;
+            } else {
+                target_overflow = true;
+                section_clipped[s_idx] = true;
+                let avail = content_cap.saturating_sub(used_bytes.saturating_add(sep_len));
+                let clipped = clip_utf8(&block.text, avail).trim_end().to_owned();
+                if !clipped.is_empty() {
+                    used_bytes = used_bytes
+                        .saturating_add(sep_len)
+                        .saturating_add(clipped.len());
+                    kept_slots[s_idx][b_idx] = Some(clipped);
+                }
+                break 'phase1;
+            }
+        }
+    }
+
+    // Phase 2: fill remaining budget with folded siblings in source order.
+    let mut sibling_overflow = false;
+    if !target_overflow {
+        'phase2: for (s_idx, section) in targets.iter().enumerate() {
+            for (b_idx, block) in section.blocks.iter().enumerate() {
+                if block.is_target {
+                    continue;
+                }
+                let sep_len = if used_bytes == 0 { 0 } else { 2 };
+                let next_len = used_bytes
+                    .saturating_add(sep_len)
+                    .saturating_add(block.text.len());
+                if next_len <= content_cap {
+                    kept_slots[s_idx][b_idx] = Some(block.text.clone());
+                    used_bytes = next_len;
+                } else {
+                    sibling_overflow = true;
+                    break 'phase2;
+                }
+            }
+        }
+    }
+
+    let mut emitted = Vec::with_capacity(targets.len());
+    for ((section, slots), clipped) in targets.into_iter().zip(kept_slots).zip(section_clipped) {
+        let mut truncated = clipped;
+        let mut parts = Vec::new();
+        for slot in slots {
+            match slot {
+                Some(b) => parts.push(b),
+                None => truncated = true,
+            }
+        }
+        let content = parts.join("\n\n");
+        if !content.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&content);
+        }
+        emitted.push(EmittedSection {
+            display: section.display,
+            language: section.language,
+            symbols: section.symbols,
+            raw_bytes: section.raw_bytes,
+            content,
+            truncated,
+        });
+    }
+    (emitted, target_overflow || sibling_overflow)
+}
+
+fn pack_callers(
+    callers: Vec<PackedSection>,
+    content_cap: usize,
+    initial_overflow: bool,
+    text: &mut String,
+) -> (Vec<EmittedSection>, usize) {
+    let mut emitted_callers = Vec::with_capacity(callers.len());
+    let mut truncated_callers = 0usize;
+    let mut caller_overflow = initial_overflow;
+
+    for section in callers {
+        if caller_overflow {
+            truncated_callers = truncated_callers.saturating_add(1);
+            emitted_callers.push(EmittedSection {
+                display: section.display,
+                language: section.language,
+                symbols: Vec::new(),
+                raw_bytes: section.raw_bytes,
+                content: String::new(),
+                truncated: true,
+            });
+            continue;
+        }
+        let outer_sep_len = if text.is_empty() { 0 } else { 2 };
+        let mut kept = String::new();
+        let mut section_truncated = false;
+        for block in &section.blocks {
+            let inner_sep = if kept.is_empty() { "" } else { "\n\n" };
+            let next_len = text
+                .len()
+                .saturating_add(outer_sep_len)
+                .saturating_add(kept.len())
+                .saturating_add(inner_sep.len())
+                .saturating_add(block.text.len());
+            if next_len <= content_cap {
+                kept.push_str(inner_sep);
+                kept.push_str(&block.text);
+            } else {
+                section_truncated = true;
+                caller_overflow = true;
+                break;
+            }
+        }
+        if !kept.is_empty() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&kept);
+        }
+        if section_truncated {
+            truncated_callers = truncated_callers.saturating_add(1);
+        }
+        emitted_callers.push(EmittedSection {
+            display: section.display,
+            language: section.language,
+            symbols: Vec::new(),
+            raw_bytes: section.raw_bytes,
+            content: kept,
+            truncated: section_truncated,
+        });
+    }
+    (emitted_callers, truncated_callers)
+}
+
+fn join_blocks(blocks: &[PackedBlock]) -> String {
+    let mut out = String::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&block.text);
+    }
+    out
+}
+
 fn join_all_sections(targets: &[PackedSection], callers: &[PackedSection]) -> String {
     let mut parts = Vec::new();
     for s in targets.iter().chain(callers.iter()) {
         if !s.blocks.is_empty() {
-            parts.push(s.blocks.join("\n\n"));
+            parts.push(join_blocks(&s.blocks));
         }
     }
     let mut joined = parts.join("\n\n");
@@ -203,12 +285,13 @@ fn join_all_sections(targets: &[PackedSection], callers: &[PackedSection]) -> St
 }
 
 fn into_full_emitted(section: PackedSection) -> EmittedSection {
+    let content = join_blocks(&section.blocks);
     EmittedSection {
         display: section.display,
         language: section.language,
         symbols: section.symbols,
         raw_bytes: section.raw_bytes,
-        content: section.blocks.join("\n\n"),
+        content,
         truncated: false,
     }
 }
@@ -230,7 +313,7 @@ pub(crate) fn render_json(outcome: &PackOutcome) -> String {
         ((1.0 - (outcome.emitted_tokens as f64 / outcome.raw_tokens as f64)) * 100.0)
             .clamp(0.0, 100.0)
     };
-    let mut out = String::with_capacity(outcome.text.len() + 512);
+    let mut out = String::with_capacity(outcome.text.len().saturating_add(512));
     let _ = write!(
         out,
         "{{\n  \"schema\": \"engram-lens.pack.v1\",\n  \"budget_tokens\": {},\n  \"token_estimator\": {},\n  \"raw_tokens\": {},\n  \"emitted_tokens\": {},\n  \"reduction_pct\": {:.1},\n  \"truncated\": {},\n  \"truncated_callers\": {},\n  \"targets\": [\n",

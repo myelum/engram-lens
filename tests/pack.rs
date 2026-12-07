@@ -906,3 +906,609 @@ mod tests {
     assert!(!bad_lang_sym.status.success());
     assert!(stderr(&bad_lang_sym).contains("unsupported language"));
 }
+
+#[test]
+fn cwd_confinement_blocks_absolute_paths_without_root() {
+    let inside = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(inside.path(), "src/ok.rs", "pub fn ok() -> i32 { 1 }\n");
+    write_file(
+        outside.path(),
+        "secret.rs",
+        "pub fn secret() -> i32 { 2 }\n",
+    );
+
+    // Absolute path outside CWD must be rejected even when --root is omitted.
+    let abs_escape = engram_lens()
+        .current_dir(inside.path())
+        .args([
+            "pack",
+            "--target",
+            outside.path().join("secret.rs").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !abs_escape.status.success(),
+        "expected absolute path outside CWD to fail, stdout:\n{}",
+        stdout(&abs_escape)
+    );
+    assert!(stderr(&abs_escape).contains("outside"));
+
+    // Absolute path inside CWD without --root succeeds.
+    let abs_ok = engram_lens()
+        .current_dir(inside.path())
+        .args([
+            "pack",
+            "--target",
+            inside.path().join("src/ok.rs").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(abs_ok.status.success(), "stderr: {}", stderr(&abs_ok));
+
+    // Symlink inside CWD pointing outside, referenced via absolute path, must also fail.
+    #[cfg(unix)]
+    {
+        let link = inside.path().join("src/abs_escape_link.rs");
+        std::os::unix::fs::symlink(outside.path().join("secret.rs"), &link).unwrap();
+        let sym_escape = engram_lens()
+            .current_dir(inside.path())
+            .args(["pack", "--caller", link.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!sym_escape.status.success());
+        assert!(stderr(&sym_escape).contains("outside"));
+    }
+}
+
+#[test]
+fn colon_paths_and_whole_file_plus_missing_symbol_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "dir:v1/lib.rs", "pub fn foo() -> i32 { 7 }\n");
+    write_file(
+        dir.path(),
+        "src/v1:draft.rs",
+        "pub fn keep_me() -> i32 { 9 }\n",
+    );
+    write_file(dir.path(), "src/a.rs", "pub fn real_fn() -> i32 { 1 }\n");
+
+    let colon_dir = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "dir:v1/lib.rs:foo",
+            "--target",
+            "src/v1:draft.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(colon_dir.status.success(), "stderr: {}", stderr(&colon_dir));
+    let colon_text = stdout(&colon_dir);
+    assert!(colon_text.contains("pub fn foo() -> i32 { 7 }"));
+    assert!(colon_text.contains("pub fn keep_me() -> i32 { 9 }"));
+
+    let colon_file_sym = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/v1:draft.rs:keep_me",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        colon_file_sym.status.success(),
+        "stderr: {}",
+        stderr(&colon_file_sym)
+    );
+    assert!(stdout(&colon_file_sym).contains("pub fn keep_me() -> i32 { 9 }"));
+
+    // Combining --target a.rs and --target a.rs:missing must fail instead of silently accepting missing.
+    let mixed_missing = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/a.rs",
+            "--target",
+            "src/a.rs:missing_sym",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !mixed_missing.status.success(),
+        "expected missing symbol error even when whole file is targeted, stdout:\n{}",
+        stdout(&mixed_missing)
+    );
+    assert!(stderr(&mixed_missing).contains("missing_sym"));
+}
+
+#[test]
+fn budget_caller_outer_sep_never_glues_footer_onto_code() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "src/t.rs",
+        "pub fn target_fn() -> i32 {\n    42\n}\n",
+    );
+    let mut caller = String::new();
+    for i in 0..8 {
+        caller.push_str(&format!(
+            "pub fn caller_fn_{i}(alpha: usize) -> usize {{\n    alpha + {i}\n}}\n"
+        ));
+    }
+    write_file(dir.path(), "src/c.rs", &caller);
+
+    for budget in 45..=115 {
+        let out = engram_lens()
+            .args([
+                "pack",
+                "--root",
+                dir.path().to_str().unwrap(),
+                "--target",
+                "src/t.rs:target_fn",
+                "--caller",
+                "src/c.rs",
+                "--budget-tokens",
+                &budget.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        let text = stdout(&out);
+        assert!(
+            text.len().div_ceil(4) <= budget,
+            "budget {budget} exceeded ({} tokens):\n{text}",
+            text.len().div_ceil(4)
+        );
+        if let Some(pos) = text.find("// [truncated")
+            && pos > 0
+        {
+            assert!(
+                text[..pos].ends_with('\n'),
+                "footer glued without newline at budget {budget}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn budget_prioritizes_late_target_symbol_over_folded_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = String::new();
+    for i in 0..30 {
+        src.push_str(&format!(
+            "pub fn early_sibling_{i:02}(x: usize, y: usize) -> usize {{\n    x.wrapping_add(y).wrapping_add({i})\n}}\n\n"
+        ));
+    }
+    src.push_str(
+        "pub fn late_target_fn(n: u64) -> u64 {\n    let late_unique_marker = n * 3 + 7;\n    late_unique_marker\n}\n",
+    );
+    write_file(dir.path(), "src/late.rs", &src);
+
+    let out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/late.rs:late_target_fn",
+            "--budget-tokens",
+            "90",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("late_unique_marker = n * 3 + 7;"),
+        "late target symbol was evicted by folded siblings:\n{text}"
+    );
+    assert!(text.len().div_ceil(4) <= 90);
+}
+
+#[test]
+fn nested_target_symbol_preserves_indentation_in_rust_python_and_ts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "src/indent.rs",
+        "impl Engine {\n    pub fn start(&mut self) -> &'static str {\n        if self.ready {\n            return \"line1\ncol0_literal\";\n        }\n        \"idle\"\n    }\n}\n",
+    );
+    write_file(
+        dir.path(),
+        "app/indent.py",
+        "class Client:\n    def run(self, x: int) -> int:\n        if x > 0:\n            return x + 1\n        return 0\n",
+    );
+    write_file(
+        dir.path(),
+        "web/indent.ts",
+        "export class Api {\n    public run(x: number): number {\n        if (x > 0) {\n            return x + 1;\n        }\n        return 0;\n    }\n}\n",
+    );
+
+    let out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/indent.rs:Engine::start",
+            "--target",
+            "app/indent.py:Client::run",
+            "--target",
+            "web/indent.ts:Api::run",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+
+    // Rust preserves relative block indent AND col-0 multiline string literal.
+    assert!(
+        text.contains("  pub fn start(&mut self) -> &'static str {\n      if self.ready {\n          return \"line1\ncol0_literal\";\n      }\n      \"idle\"\n  }"),
+        "rust nested indentation corrupted:\n{text}"
+    );
+    // Python aligns `def` with target indent and preserves relative body indent.
+    assert!(
+        text.contains("  def run(self, x: int) -> int:\n      if x > 0:\n          return x + 1\n      return 0"),
+        "python nested indentation corrupted:\n{text}"
+    );
+    // TypeScript aligns method header with target indent and preserves relative body indent.
+    assert!(
+        text.contains("  public run(x: number): number {\n      if (x > 0) {\n          return x + 1;\n      }\n      return 0;\n  }"),
+        "ts nested indentation corrupted:\n{text}"
+    );
+}
+
+#[test]
+fn exported_large_ts_interface_enum_implicit_arrows_multi_decl_and_namespaces() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "web/types.tsx",
+        r#"export interface HugeConfig {
+    endpointUrl: string;
+    requestTimeoutMillis: number;
+    retryBackoffMultiplier: number;
+    maxConcurrentConnections: number;
+    enableTelemetryTracing: boolean;
+    hidden_interface_field_marker: string;
+}
+
+export enum HugeStatus {
+    PendingInitialization = "PENDING_INITIALIZATION",
+    ActiveProcessing = "ACTIVE_PROCESSING",
+    CompletedSuccessfully = "COMPLETED_SUCCESSFULLY",
+    FailedWithRetryableError = "FAILED_WITH_RETRYABLE_ERROR",
+    HiddenEnumMemberMarker = "HIDDEN_ENUM_MEMBER_MARKER",
+}
+
+export const UserCard = ({ name, role }: { name: string; role: string }) => (
+    <div className="user-card-container">
+        <h2 className="user-card-title">{name}</h2>
+        <span className="user-card-role">{role}</span>
+        <p>hidden_jsx_arrow_body_marker</p>
+    </div>
+);
+
+export const firstOp = (a: number) => {
+    const hidden_first_op = a + 1;
+    return hidden_first_op;
+}, secondOp = (b: number) => {
+    const hidden_second_op = b * 2;
+    return hidden_second_op;
+};
+
+export namespace Metrics {
+    export function recordMetric(name: string, val: number): void {
+        const hidden_ns_body = `${name}:${val}`;
+        console.log(hidden_ns_body);
+    }
+}
+
+declare function nativeBridge(ptr: number, len: number): boolean;
+declare namespace NativeHost {
+    function version(): string;
+}
+"#,
+    );
+
+    let out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--caller",
+            "web/types.tsx",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+
+    assert!(
+        text.contains("export interface HugeConfig { /* ..."),
+        "got:\n{text}"
+    );
+    assert!(
+        !text.contains("hidden_interface_field_marker"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("export enum HugeStatus { /* ..."),
+        "got:\n{text}"
+    );
+    assert!(!text.contains("HiddenEnumMemberMarker"), "got:\n{text}");
+    assert!(text.contains("export const UserCard ="), "got:\n{text}");
+    assert!(
+        !text.contains("hidden_jsx_arrow_body_marker"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("firstOp") && text.contains("secondOp"),
+        "got:\n{text}"
+    );
+    assert!(
+        !text.contains("hidden_first_op") && !text.contains("hidden_second_op"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("export namespace Metrics {")
+            && text.contains("export function recordMetric"),
+        "got:\n{text}"
+    );
+    assert!(!text.contains("hidden_ns_body"), "got:\n{text}");
+    assert!(
+        text.contains("declare function nativeBridge(ptr: number, len: number): boolean;"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("declare namespace NativeHost {"),
+        "got:\n{text}"
+    );
+
+    // Targeting second declarator & namespace member directly works too.
+    let target_out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "web/types.tsx:secondOp",
+            "--target",
+            "web/types.tsx:Metrics::recordMetric",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        target_out.status.success(),
+        "stderr: {}",
+        stderr(&target_out)
+    );
+    let target_text = stdout(&target_out);
+    assert!(target_text.contains("hidden_second_op"));
+    assert!(target_text.contains("hidden_ns_body"));
+}
+
+#[test]
+fn rust_tuple_struct_mod_enclosing_generic_trait_impl_cfg_all_test_and_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "src/advanced.rs",
+        r##"pub struct BigTuple(
+    pub String,
+    pub Vec<u8>,
+    pub std::collections::BTreeMap<String, Vec<usize>>,
+    pub Option<Box<dyn Send + Sync>>,
+    pub std::sync::Arc<[u64; 16]>,
+);
+
+pub mod my_mod {
+    pub fn helper(x: i32) -> i32 {
+        let my_mod_helper_body = x + 10;
+        my_mod_helper_body
+    }
+
+    pub fn other(x: i32) -> i32 {
+        let hidden_my_mod_other = x - 1;
+        hidden_my_mod_other
+    }
+}
+
+pub struct Boxed<T>(T);
+
+impl<'a, T> std::fmt::Display for &'a Boxed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let boxed_fmt_body = f.write_str("boxed");
+        boxed_fmt_body
+    }
+}
+
+// SAFETY: pointer must be non-null
+// and validly aligned for writes.
+pub unsafe fn safety_demo(ptr: *mut u8, val: u8) {
+    // SAFETY: inner invariant line 1
+    // inner invariant line 2
+    *ptr = val; // SAFETY: trailing write invariant
+}
+
+/* SAFETY: block invariant line 1
+ * block invariant line 2
+ */
+pub unsafe fn block_safety_demo(ptr: *const u8) -> u8 {
+    *ptr
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    fn hidden_unix_test() {
+        let secret_unix_test = 1;
+        let _ = secret_unix_test;
+    }
+}
+
+#[cfg(not(test))]
+mod prod_only {
+    pub fn prod_entry() -> i32 {
+        let hidden_prod_body = 9;
+        hidden_prod_body
+    }
+}
+
+#[doc = r#"raw " // string"#]
+pub fn sig_edges<'a>(
+    a: &'a str, // trailing comment should not eat closing paren
+    b: char,    // another comment
+) -> (
+    i32,
+) {
+    let _ = (a, b);
+    (1,)
+}
+"##,
+    );
+
+    let out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/advanced.rs:my_mod::helper",
+            "--target",
+            "src/advanced.rs:Boxed::fmt",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+
+    // P2-1: tuple struct folds with parens, not braces.
+    assert!(
+        text.contains("pub struct BigTuple(/* ... 5 fields */);"),
+        "got:\n{text}"
+    );
+    assert!(!text.contains("pub struct BigTuple {"), "got:\n{text}");
+
+    // P2-2: mod enclosing & generic/ref/trait impl matched.
+    assert!(
+        text.contains("my_mod_helper_body = x + 10;"),
+        "got:\n{text}"
+    );
+    assert!(!text.contains("hidden_my_mod_other"), "got:\n{text}");
+    assert!(text.contains("boxed_fmt_body"), "got:\n{text}");
+
+    // P2-2: cfg(all(test, unix)) folds, cfg(not(test)) does NOT fold as test module.
+    assert!(text.contains("mod unix_tests { /* ..."), "got:\n{text}");
+    assert!(!text.contains("secret_unix_test"), "got:\n{text}");
+    assert!(
+        text.contains("pub fn prod_entry() -> i32 { /* ..."),
+        "got:\n{text}"
+    );
+
+    // P2-4: multiline & trailing SAFETY comments preserved.
+    assert!(
+        text.contains("// SAFETY: pointer must be non-null"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("// and validly aligned for writes."),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("// SAFETY: inner invariant line 1"),
+        "got:\n{text}"
+    );
+    assert!(text.contains("// inner invariant line 2"), "got:\n{text}");
+    assert!(
+        text.contains("// SAFETY: trailing write invariant"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("/* SAFETY: block invariant line 1"),
+        "got:\n{text}"
+    );
+    assert!(text.contains("* block invariant line 2"), "got:\n{text}");
+
+    // Trait-name qualification (`Display::fmt`) matches trait impl method too.
+    let trait_out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--target",
+            "src/advanced.rs:Display::fmt",
+        ])
+        .output()
+        .unwrap();
+    assert!(trait_out.status.success(), "stderr: {}", stderr(&trait_out));
+    assert!(stdout(&trait_out).contains("boxed_fmt_body"));
+
+    // P1-7 & P2-5: raw string, line comments in signature, lifetimes, and 1-tuple preserved.
+    assert!(
+        text.contains("#[doc = r#\"raw \" // string\"#]"),
+        "got:\n{text}"
+    );
+    assert!(
+        text.contains("pub fn sig_edges<'a>(a: &'a str, b: char) -> (i32,) { /* ..."),
+        "signature collapsed badly:\n{text}"
+    );
+}
+
+#[test]
+fn empty_files_never_emit_inverted_range_and_fallback_preserves_language_and_py_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "empty.txt", "");
+    write_file(dir.path(), "script.py", "print('hello top level')\n");
+    write_file(
+        dir.path(),
+        "py_edges.py",
+        r##"def compute(
+    sep: str = '"#"',  # hash inside single-quoted string
+    flag: bool = True,  # trailing comment
+) -> tuple[int,]:
+    x = 1  # SAFETY: trailing python safety note
+    return (x,)
+"##,
+    );
+
+    let out = engram_lens()
+        .args([
+            "pack",
+            "--root",
+            dir.path().to_str().unwrap(),
+            "--caller",
+            "empty.txt",
+            "--caller",
+            "script.py",
+            "--caller",
+            "py_edges.py",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let raw = stdout(&out);
+    validate_json(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{raw}"));
+
+    assert!(!raw.contains(":1-0"), "inverted 1-0 range emitted:\n{raw}");
+    assert!(
+        raw.contains("\"path\": \"script.py\",\n      \"language\": \"python\""),
+        "fallback overwrote language to text:\n{raw}"
+    );
+    assert!(
+        raw.contains("def compute(sep: str = '\\\"#\\\"', flag: bool = True) -> tuple[int,]:"),
+        "python signature collapsed badly:\n{raw}"
+    );
+    assert!(
+        raw.contains("# SAFETY: trailing python safety note"),
+        "got:\n{raw}"
+    );
+}

@@ -37,6 +37,7 @@ pub(crate) enum PackFormat {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetSpec {
+    pub raw: String,
     pub path: PathBuf,
     pub symbol: Option<String>,
 }
@@ -48,16 +49,13 @@ impl FromStr for TargetSpec {
         if raw.is_empty() {
             return Err("target specification cannot be empty".to_owned());
         }
-        let bytes = raw.as_bytes();
-        // Preserve Windows drive letter prefix like `C:\path\file.rs:sym`.
-        let search_from = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-        {
-            2
-        } else {
-            0
-        };
-        let Some(rel_colon) = raw[search_from..].find(':') else {
+        // Only split on a single `:` (not `::`) occurring after the last path separator so
+        // Windows drive/verbatim prefixes (`C:\`, `\\?\C:\`), colon-containing directories
+        // (`dir:v1/lib.rs:foo`), and 1-char Unix filenames (`a:foo`, `a:Engine::start`) all parse cleanly.
+        let search_from = raw.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
+        let Some(rel_colon) = find_last_single_colon(&raw[search_from..]) else {
             return Ok(Self {
+                raw: raw.to_owned(),
                 path: PathBuf::from(raw),
                 symbol: None,
             });
@@ -65,17 +63,34 @@ impl FromStr for TargetSpec {
         let colon = search_from + rel_colon;
         let path_part = &raw[..colon];
         let sym_part = &raw[colon + 1..];
-        if path_part.is_empty() {
+        if path_part.is_empty() || path_part.ends_with(['/', '\\']) {
             return Err("target path before ':' cannot be empty".to_owned());
         }
         if sym_part.is_empty() {
             return Err("target symbol after ':' cannot be empty".to_owned());
         }
         Ok(Self {
+            raw: raw.to_owned(),
             path: PathBuf::from(path_part),
             symbol: Some(sym_part.to_owned()),
         })
     }
+}
+
+fn find_last_single_colon(tail: &str) -> Option<usize> {
+    let bytes = tail.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b':' {
+            let prev_colon = i > 0 && bytes[i - 1] == b':';
+            let next_colon = i + 1 < bytes.len() && bytes[i + 1] == b':';
+            if !prev_colon && !next_colon {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -103,5 +118,32 @@ mod tests {
         assert!("src/lib.rs:".parse::<TargetSpec>().is_err());
         assert!(":symbol".parse::<TargetSpec>().is_err());
         assert!("".parse::<TargetSpec>().is_err());
+    }
+
+    #[test]
+    fn target_spec_handles_one_char_files_colons_in_dirs_and_verbatim_paths() {
+        let one_char: TargetSpec = "a:foo".parse().unwrap();
+        assert_eq!(one_char.path, PathBuf::from("a"));
+        assert_eq!(one_char.symbol.as_deref(), Some("foo"));
+
+        let one_char_qual: TargetSpec = "a:Engine::start".parse().unwrap();
+        assert_eq!(one_char_qual.path, PathBuf::from("a"));
+        assert_eq!(one_char_qual.symbol.as_deref(), Some("Engine::start"));
+
+        let verbatim: TargetSpec = r"\\?\C:\foo\bar.rs:sym".parse().unwrap();
+        assert_eq!(verbatim.path, PathBuf::from(r"\\?\C:\foo\bar.rs"));
+        assert_eq!(verbatim.symbol.as_deref(), Some("sym"));
+
+        let verbatim_whole: TargetSpec = r"\\?\C:\foo\bar.rs".parse().unwrap();
+        assert_eq!(verbatim_whole.path, PathBuf::from(r"\\?\C:\foo\bar.rs"));
+        assert_eq!(verbatim_whole.symbol, None);
+
+        let colon_dir: TargetSpec = "dir:v1/lib.rs:foo".parse().unwrap();
+        assert_eq!(colon_dir.path, PathBuf::from("dir:v1/lib.rs"));
+        assert_eq!(colon_dir.symbol.as_deref(), Some("foo"));
+
+        let colon_dir_whole: TargetSpec = "dir:v1/lib.rs".parse().unwrap();
+        assert_eq!(colon_dir_whole.path, PathBuf::from("dir:v1/lib.rs"));
+        assert_eq!(colon_dir_whole.symbol, None);
     }
 }

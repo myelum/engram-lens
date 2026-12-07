@@ -4,6 +4,7 @@ use crate::{
     ci_slice::CiSliceArgs,
     doctor::{self, AST_GREP_CANDIDATES, DoctorArgs, FD_CANDIDATES, JSON_CANDIDATES},
     http::HttpProbe,
+    pack::PackArgs,
     pdf::{self, PdfText},
     read::ReadArgs,
 };
@@ -40,6 +41,8 @@ pub(crate) enum Action {
     Doctor(DoctorArgs),
     /// Slice a CI, compiler, or test log into a bounded failure window (`ir.v1`).
     CiSlice(CiSliceArgs),
+    /// Pack full target symbols and AST-folded caller signatures within a token budget.
+    Pack(PackArgs),
     /// Read numbered line ranges from one or more regular files.
     Read(ReadArgs),
     /// Find paths with fd (or fdfind); defaults to all visible paths below the current directory.
@@ -330,7 +333,11 @@ impl Action {
             Self::RunCheck { recipe, path } => recipe.command(path)?,
             Self::PdfInfo { path } => pdf::info(path)?,
             Self::PdfText(args) => args.command()?,
-            Self::Read(_) | Self::HttpProbe(_) | Self::Doctor(_) | Self::CiSlice(_) => {
+            Self::Read(_)
+            | Self::HttpProbe(_)
+            | Self::Doctor(_)
+            | Self::CiSlice(_)
+            | Self::Pack(_) => {
                 return Err(io::Error::other("action requires specialized preparation"));
             }
         };

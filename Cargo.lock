@@ -122,6 +122,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "engram-lens"
+version = "0.5.0"
+dependencies = [
+ "clap",
+ "libc",
+ "rustix",
+ "signal-hook",
+ "tempfile",
+ "url",
+ "wait-timeout",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -136,19 +149,6 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "engram-lens"
-version = "0.4.0"
-dependencies = [
- "clap",
- "libc",
- "rustix",
- "signal-hook",
- "tempfile",
- "url",
- "wait-timeout",
-]
 
 [[package]]
 name = "form_urlencoded"

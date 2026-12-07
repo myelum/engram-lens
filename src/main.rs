@@ -7,6 +7,7 @@ mod cli;
 mod doctor;
 mod egress;
 mod http;
+mod pack;
 mod pdf;
 mod read;
 
@@ -114,6 +115,11 @@ fn run(cli: Cli, diag: &mut Diagnostics) -> io::Result<ExitCode> {
             ));
         }
         let output = ci_slice::run(args, limits, deadline)?;
+        ci_slice::write_stdout_with_deadline(output.into_bytes(), deadline)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Action::Pack(args) = &cli.action {
+        let output = pack::run(args, deadline)?;
         ci_slice::write_stdout_with_deadline(output.into_bytes(), deadline)?;
         return Ok(ExitCode::SUCCESS);
     }
